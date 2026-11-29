@@ -1,3 +1,5 @@
+#[cfg(feature = "tailnet")]
+use std::sync::Arc;
 use std::{collections::HashSet, sync::OnceLock};
 
 use axum::{
@@ -8,8 +10,9 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use cja::server::{cookies::CookieKey, session::SESSION_COOKIE_NAME};
 use cja_passport::{
-    AllowedSubject, BearerUser, CurrentUser, HasPassportConfig, OptionalUser, PassportConfig,
-    SessionTimings, passport_router,
+    AllowedSubject, BearerUser, CurrentUser, HasMcpOAuthConfig, HasPassportConfig, McpOAuthConfig,
+    McpUser, OAuthOptions, OptionalUser, PassportConfig, SessionTimings, oauth_router,
+    passport_router,
 };
 use cja_secret::{FakeSetec, Secret, Secrets};
 use httpmock::{
@@ -32,6 +35,7 @@ pub struct TestState {
     pub pool: PgPool,
     pub key: CookieKey,
     pub config: PassportConfig,
+    pub oauth: McpOAuthConfig,
 }
 impl cja::app_state::AppState for TestState {
     fn version(&self) -> &'static str {
@@ -49,6 +53,11 @@ impl HasPassportConfig for TestState {
         &self.config
     }
 }
+impl HasMcpOAuthConfig for TestState {
+    fn mcp_oauth_config(&self) -> &McpOAuthConfig {
+        &self.oauth
+    }
+}
 
 #[derive(Secrets)]
 struct TestSecrets {
@@ -63,6 +72,7 @@ pub struct Fixture {
     pub guard: cja::testing::test_db::TestDatabaseGuard,
     pub fake: FakeSetec,
     pub refresher: cja_secret::Refresher,
+    pub issuer: String,
 }
 
 fn key() -> &'static RsaPrivateKey {
@@ -116,19 +126,77 @@ async fn api(BearerUser(user): BearerUser) -> String {
 async fn optional(OptionalUser(user): OptionalUser) -> String {
     user.map_or_else(|| "none".to_owned(), |user| user.user_id.to_string())
 }
+async fn mcp(McpUser(user): McpUser) -> String {
+    user.user_id.to_string()
+}
 
 impl Fixture {
     pub async fn new() -> Self {
-        Self::new_with_token_endpoint(None).await
+        Self::new_with_settings(None, OAuthOptions::default(), &["userid:123"]).await
     }
 
     pub async fn new_with_token_endpoint(token_endpoint: Option<String>) -> Self {
+        Self::new_with_settings(token_endpoint, OAuthOptions::default(), &["userid:123"]).await
+    }
+
+    pub async fn new_with_oauth_options(options: OAuthOptions) -> Self {
+        Self::new_with_settings(None, options, &["userid:123"]).await
+    }
+
+    pub async fn new_with_allowed_subjects(subjects: &[&str]) -> Self {
+        Self::new_with_settings(None, OAuthOptions::default(), subjects).await
+    }
+
+    async fn new_with_settings(
+        token_endpoint: Option<String>,
+        options: OAuthOptions,
+        subjects: &[&str],
+    ) -> Self {
+        Self::new_with_transport(token_endpoint, options, subjects, None, None).await
+    }
+
+    #[cfg(feature = "tailnet")]
+    pub async fn with_dialer(issuer: String, dialer: Arc<dyn setec::Dialer>) -> Self {
+        Self::new_with_transport(
+            None,
+            OAuthOptions::default(),
+            &["userid:123"],
+            Some(issuer),
+            Some(dialer),
+        )
+        .await
+    }
+
+    #[cfg(feature = "tailnet")]
+    pub async fn with_dialer_and_token_endpoint(
+        issuer: String,
+        token_endpoint: String,
+        dialer: Arc<dyn setec::Dialer>,
+    ) -> Self {
+        Self::new_with_transport(
+            Some(token_endpoint),
+            OAuthOptions::default(),
+            &["userid:123"],
+            Some(issuer),
+            Some(dialer),
+        )
+        .await
+    }
+
+    async fn new_with_transport(
+        token_endpoint: Option<String>,
+        options: OAuthOptions,
+        subjects: &[&str],
+        issuer_override: Option<String>,
+        #[cfg(feature = "tailnet")] dialer: Option<Arc<dyn setec::Dialer>>,
+        #[cfg(not(feature = "tailnet"))] _dialer: Option<()>,
+    ) -> Self {
         let (pool, guard) = cja::testing::test_db::create_test_database("cja_passport_test_")
             .await
             .unwrap();
         cja_passport::run_migrations(&pool).await.unwrap();
         let server = MockServer::start_async().await;
-        let issuer = server.base_url();
+        let issuer = issuer_override.unwrap_or_else(|| server.base_url());
         let token_endpoint = token_endpoint.unwrap_or_else(|| format!("{issuer}/token"));
         server
             .mock_async(|when, then| {
@@ -154,25 +222,41 @@ impl Fixture {
         let fake = FakeSetec::new([("attic/passport/test-client", b"secret".as_slice())]);
         let (secrets, refresher) = fake.store().load::<TestSecrets>().await.unwrap();
         let config = PassportConfig::new(
-            IssuerUrl::new(issuer).unwrap(),
+            IssuerUrl::new(issuer.clone()).unwrap(),
             RedirectUrl::new("https://app.example.test/auth/callback".into()).unwrap(),
             ClientId::new("test-client".into()),
             secrets.client.watch(),
-            HashSet::from([AllowedSubject::new("userid:123").unwrap()]),
+            subjects
+                .iter()
+                .map(|subject| AllowedSubject::new(*subject).unwrap())
+                .collect(),
             HashSet::from(["testapp".to_owned()]),
             SessionTimings::default(),
         )
         .unwrap();
+        #[cfg(feature = "tailnet")]
+        let config = match dialer {
+            Some(dialer) => config.dialer(dialer).unwrap(),
+            None => config,
+        };
         let state = TestState {
             pool,
             key: CookieKey::generate(),
             config,
+            oauth: McpOAuthConfig::new(
+                url::Url::parse("https://app.example.test/").unwrap(),
+                url::Url::parse("https://app.example.test/mcp").unwrap(),
+                options,
+            )
+            .unwrap(),
         };
         let router = Router::new()
             .route("/private", get(protected))
             .route("/api", get(api))
             .route("/optional", get(optional))
+            .route("/mcp", get(mcp))
             .merge(passport_router::<TestState>())
+            .merge(oauth_router::<TestState>())
             .layer(tower_cookies::CookieManagerLayer::new())
             .with_state(state.clone());
         Self {
@@ -182,6 +266,7 @@ impl Fixture {
             guard,
             fake,
             refresher,
+            issuer,
         }
     }
 
@@ -208,6 +293,32 @@ impl Fixture {
             .oneshot(
                 builder
                     .body(axum::body::Body::from(body.unwrap_or_default().to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    pub async fn form(
+        &self,
+        uri: &str,
+        cookie: Option<&str>,
+        fields: &[(&str, &str)],
+    ) -> Response<axum::body::Body> {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        serializer.extend_pairs(fields.iter().copied());
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/x-www-form-urlencoded");
+        if let Some(cookie) = cookie {
+            builder = builder.header("cookie", cookie);
+        }
+        self.router
+            .clone()
+            .oneshot(
+                builder
+                    .body(axum::body::Body::from(serializer.finish()))
                     .unwrap(),
             )
             .await
