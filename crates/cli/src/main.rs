@@ -985,7 +985,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// use cja::server::session::{AppSession, CJASession, Session};
 ///
 /// // Session-aware route handler
-/// async fn root(Session(session): Session<SiteSession>) -> impl IntoResponse {
+/// async fn root(_: Home, Session(session): Session<SiteSession>) -> impl IntoResponse {
 ///     // HTML with session display
 /// }
 ///
@@ -997,7 +997,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// With minimal features:
 /// ```rust,ignore
 /// // Simple route handler
-/// async fn root() -> impl IntoResponse {
+/// async fn root(_: Home) -> impl IntoResponse {
 ///     // Basic HTML response
 /// }
 /// // No background modules
@@ -1025,6 +1025,7 @@ use cja::{
     color_eyre::eyre::Context as _,
     server::{
         cookies::CookieKey,
+        routes::{RouterExt as _, TypedPath},
         run_server_until,
 ",
     );
@@ -1124,9 +1125,14 @@ pub async fn setup_db_pool() -> cja::Result<PgPool> {
     Ok(pool)
 }
 
+/// The landing page at `/`.
+#[derive(TypedPath)]
+#[typed_path("/")]
+struct Home;
+
 fn routes(app_state: AppState) -> axum::Router {
     axum::Router::new()
-        .route("/", axum::routing::get(root))
+        .typed_get(root)
         .with_state(app_state)
 }
 
@@ -1144,7 +1150,7 @@ fn generate_session_handler(no_sessions: bool) -> &'static str {
     if no_sessions {
         // Simple root handler without sessions
         r#"
-async fn root() -> impl IntoResponse {
+async fn root(_: Home) -> impl IntoResponse {
     html! {
         html {
             head {
@@ -1198,7 +1204,7 @@ impl AppSession for SiteSession {
     }
 }
 
-async fn root(Session(session): Session<SiteSession>) -> impl IntoResponse {
+async fn root(_: Home, Session(session): Session<SiteSession>) -> impl IntoResponse {
     html! {
         html {
             head {
@@ -1459,6 +1465,34 @@ mod tests {
             assert!(!main_rs.contains("pg_advisory_lock"));
             assert!(!main_rs.contains("sqlx::query!")); // runtime SQL only: compiles without a DB
             assert!(!main_rs.contains("tokio::spawn")); // everything goes through the Supervisor
+        }
+    }
+
+    #[test]
+    fn generated_routes_use_typed_routes() {
+        for (no_cron, no_jobs, no_sessions) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            let main_rs = generate_main_rs(no_cron, no_jobs, no_sessions);
+            assert!(
+                main_rs.contains("#[typed_path(\"/\")]"),
+                "route declaration missing: {no_cron}/{no_jobs}/{no_sessions}"
+            );
+            assert!(
+                main_rs.contains(".typed_get(root)"),
+                "typed registration missing: {no_cron}/{no_jobs}/{no_sessions}"
+            );
+            assert!(
+                main_rs.contains("routes::{RouterExt as _, TypedPath}"),
+                "typed-route import missing: {no_cron}/{no_jobs}/{no_sessions}"
+            );
+            assert!(
+                main_rs.contains("async fn root(_: Home"),
+                "handler must take the path struct first: {no_cron}/{no_jobs}/{no_sessions}"
+            );
         }
     }
 

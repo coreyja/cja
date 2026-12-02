@@ -330,6 +330,12 @@ fn unit_from_request_impl(ident: &syn::Ident) -> TokenStream {
         {
             type Rejection = ::cja::server::routes::__private::http::StatusCode;
 
+            // `clippy::unused_async_trait_impl` (clippy ≥ 1.99, in pedantic)
+            // fires on `async fn` impls of RPITIT trait methods with no
+            // `.await`; upstream's shape keeps the `async fn` anyway. The
+            // paired `unknown_lints` allow keeps the generated code
+            // compiling on toolchains that don't know the lint yet.
+            #[allow(unknown_lints, clippy::unused_async_trait_impl)]
             async fn from_request_parts(
                 parts: &mut ::cja::server::routes::__private::http::request::Parts,
                 _state: &S,

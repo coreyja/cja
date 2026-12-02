@@ -66,6 +66,7 @@ cron/
 server/
   mod.rs           — run_server(), middleware stack (request-user + tracing + cookies)
   app.rs           — App: default router + per-host routers, host dispatch
+  routes.rs        — Typed routes: TypedPath derive (cja-macros) + RouterExt/WithQueryParams re-exports (axum-extra typed-routing)
   cookies/
     cookie_key.rs  — CookieKey (from COOKIE_KEY env or auto-generated)
     cookie_jar.rs  — CookieJar Axum extractor
@@ -78,6 +79,22 @@ testing/
   test_db.rs       — With postgres: isolated PostgreSQL database lifecycle and stale reaping
   mock_oauth/      — Feature-gated mock OAuth server for integration tests
 ```
+
+## Typed Routes
+
+`server::routes` re-exports the trait stack (`TypedPath`, `RouterExt`,
+`WithQueryParams`) from `axum-extra`'s `typed-routing` feature, and the
+`TypedPath` derive comes from cja's own `cja-macros` proc-macro crate (a
+port of axum-macros 0.5.1's `typed_path.rs`). The derive is cja-owned
+because its generated code is `::cja`-rooted: an app crate only needs its
+`cja` dependency for both the trait impls and the percent-encoding helpers
+(`routes::__private`) to resolve — it must not have to depend on
+`axum-extra`/`axum` directly. The single `TypedPath` name carries both
+bindings via a doc-hidden `reexports` module: a glob re-export of
+`axum_extra::routing` (which binds the trait in the type namespace and
+axum-macros' derive in the macro namespace) shadowed in the macro namespace
+by an explicit re-export of cja's derive — two plain `pub use` statements
+would collide (E0252) in the macro namespace.
 
 ## Key Traits
 

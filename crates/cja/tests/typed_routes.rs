@@ -69,7 +69,10 @@ async fn typed_and_plain_routes_share_a_router() {
 #[test]
 fn links_percent_encode_params() {
     assert_eq!(
-        PostShow { slug: "a b/c?d#e%20döß".into() }.to_string(),
+        PostShow {
+            slug: "a b/c?d#e%20döß".into()
+        }
+        .to_string(),
         "/posts/a%20b%2Fc%3Fd%23e%2520d%C3%B6%C3%9F"
     );
 }
@@ -109,10 +112,15 @@ async fn typed_route_binds_to_a_host_router() {
     let response = router
         .clone()
         .oneshot(
-            Request::get(PostShow { slug: "hosted".into() }.to_string())
-                .header("host", "engine.example.com")
-                .body(Body::empty())
-                .unwrap(),
+            Request::get(
+                PostShow {
+                    slug: "hosted".into(),
+                }
+                .to_string(),
+            )
+            .header("host", "engine.example.com")
+            .body(Body::empty())
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -125,14 +133,45 @@ async fn typed_route_binds_to_a_host_router() {
     // Same path, different host: the default router has no `/posts/{slug}`.
     let response = router
         .oneshot(
-            Request::get(PostShow { slug: "hosted".into() }.to_string())
-                .header("host", "example.com")
-                .body(Body::empty())
-                .unwrap(),
+            Request::get(
+                PostShow {
+                    slug: "hosted".into(),
+                }
+                .to_string(),
+            )
+            .header("host", "example.com")
+            .body(Body::empty())
+            .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+/// Tuple structs map captures positionally — the same declare/register/build
+/// flow with unnamed fields.
+#[tokio::test]
+async fn tuple_struct_routes_build_and_extract() {
+    #[derive(TypedPath, Deserialize)]
+    #[typed_path("/teams/{team}/members/{member}")]
+    struct TeamMember(String, u32);
+
+    async fn member(m: TeamMember) -> String {
+        format!("{}:{}", m.0, m.1)
+    }
+
+    let router: Router = Router::new().typed_get(member);
+    let url = TeamMember("core ops".into(), 7).to_string();
+    assert_eq!(url, "/teams/core%20ops/members/7");
+    let response = router
+        .oneshot(Request::get(url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "core ops:7");
 }
 
 proptest! {

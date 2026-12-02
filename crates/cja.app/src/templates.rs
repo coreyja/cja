@@ -347,7 +347,7 @@ fn footer_section() -> Markup {
                             li { a href="/docs/cja/index.html" { "Documentation" } }
                             li { a href="https://github.com/coreyja/cja" { "GitHub" } }
                             li { a href="https://crates.io/crates/cja" { "Crates.io" } }
-                            li { a href="/status" { "Status" } }
+                            li { a href=(crate::routes::Status.to_string()) { "Status" } }
                         }
                     }
                     div class="footer-about" {

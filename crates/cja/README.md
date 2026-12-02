@@ -233,6 +233,72 @@ async fn run_tasks() -> cja::Result<()> {
 
 See `crates/cja.app/` in the repository for a complete working example.
 
+## Typed Routes
+
+One declaration registers a route and builds links to it, so renaming a
+route or changing its params breaks the build at every link site instead of
+shipping a 404:
+
+```rust
+use cja::server::routes::{RouterExt, TypedPath};
+use serde::Deserialize;
+
+#[derive(TypedPath, Deserialize)]
+#[typed_path("/posts/{id}")]
+struct PostShow {
+    id: i64,
+}
+
+async fn show(p: PostShow) -> String {
+    p.id.to_string()
+}
+
+fn routes() -> axum::Router {
+    axum::Router::new().typed_get(show)
+}
+
+// elsewhere: a compile-checked link
+let url = PostShow { id: 42 }.to_string(); // "/posts/42"
+```
+
+Query params are typed too:
+
+```rust
+use cja::server::routes::{TypedPath};
+use serde::Serialize;
+
+#[derive(TypedPath)]
+#[typed_path("/posts")]
+struct PostIndex;
+
+#[derive(Serialize)]
+struct Pagination {
+    page: u32,
+}
+
+let url = PostIndex.with_query_params(Pagination { page: 3 }).to_uri();
+// "/posts?&page=3"
+```
+
+Notes:
+
+- Params are percent-encoded when building links; a slug with `/`, a space,
+  or non-ASCII round-trips. An empty param value builds a trailing slash
+  that matches no capture segment (the route 404s).
+- Rename or remove a route, or change a param's type, and every link site
+  stops compiling.
+- Handlers take the path struct as their first argument; other extractors
+  (`State`, `Session`, …) follow it.
+- Typed and plain `.route()` calls mix on one router — migrate one route at
+  a time.
+- Works on `App::host` per-host routers.
+- Named and tuple structs need `serde::Deserialize`; unit structs don't.
+- Query params need no extra import — the `TypedPath` import brings the
+  trait.
+- Apps need **no** `axum-extra` dependency of their own (cja owns the
+  version), and must not add one at a different major: the traits would
+  become distinct types.
+
 ## Configuration
 
 | Variable | Required | Default | Description |
