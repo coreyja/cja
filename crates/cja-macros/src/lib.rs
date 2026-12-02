@@ -222,7 +222,7 @@ fn expand_unit_fields(ident: &syn::Ident, path: &LitStr) -> syn::Result<TokenStr
     Ok(combine_impls(
         &typed_path_impl(ident, path),
         &unit_display_impl(ident, path),
-        &unit_from_request_impl(ident),
+        &unit_from_request_impl(ident, path),
     ))
 }
 
@@ -318,11 +318,21 @@ fn unit_display_impl(ident: &syn::Ident, path: &LitStr) -> TokenStream {
     }
 }
 
-/// The unit-struct special case: no extraction — the request's full path must
-/// equal `PATH` exactly. (This means unit-struct routes do not compose under
-/// `.nest()`: the full request path is compared, not the nested remainder.)
-fn unit_from_request_impl(ident: &syn::Ident) -> TokenStream {
-    quote! {
+/// The unit-struct special case: no extraction — the request's path must
+/// equal the route's literal path. The comparison uses the matchit pattern
+/// with its `{{`/`}}` escapes resolved (`__UNESCAPED_PATH`), not the raw
+/// `TypedPath::PATH` pattern, because `parts.uri.path()` contains the
+/// literal text the route matches. (axum 0.8's `nest` strips the prefix
+/// from the request URI before handlers run, so nested unit routes see the
+/// nested remainder and compose.)
+fn unit_from_request_impl(ident: &syn::Ident, path: &LitStr) -> TokenStream {
+    let unescaped_path = unescape_matchit_braces(&path.value());
+    quote_spanned! {path.span()=>
+        impl #ident {
+            #[doc(hidden)]
+            const __UNESCAPED_PATH: &'static str = #unescaped_path;
+        }
+
         #[automatically_derived]
         impl<S> ::cja::server::routes::__private::FromRequestParts<S> for #ident
         where
@@ -340,7 +350,7 @@ fn unit_from_request_impl(ident: &syn::Ident) -> TokenStream {
                 parts: &mut ::cja::server::routes::__private::http::request::Parts,
                 _state: &S,
             ) -> ::std::result::Result<Self, Self::Rejection> {
-                if parts.uri.path() == <Self as ::cja::server::routes::TypedPath>::PATH {
+                if parts.uri.path() == Self::__UNESCAPED_PATH {
                     Ok(Self)
                 } else {
                     Err(::cja::server::routes::__private::http::StatusCode::NOT_FOUND)
@@ -348,6 +358,14 @@ fn unit_from_request_impl(ident: &syn::Ident) -> TokenStream {
             }
         }
     }
+}
+
+/// Resolves matchit's brace escapes (`{{` → `{`, `}}` → `}`) to the literal
+/// text a route matches. Matchit performs this resolution on patterns when
+/// inserting, and `format!` performs the same one on the `Display` format
+/// string, so all three agree on what a braced path means.
+fn unescape_matchit_braces(path: &str) -> String {
+    path.replace("{{", "{").replace("}}", "}")
 }
 
 fn simple_pluralize(count: usize, word: &str) -> String {
@@ -363,12 +381,17 @@ fn format_str_from_path(segments: &[Segment]) -> String {
         .iter()
         .map(|segment| match segment {
             Segment::Capture(capture, _) => format!("{{{capture}}}"),
-            // Brace-escape static segments so they render literally in the
-            // `write!` format string instead of being parsed as format
-            // arguments (which would make `to_string` panic at runtime). A
-            // static segment that is exactly `{name}` is always a capture,
-            // so this only fires for segments like `a{b`.
-            Segment::Static(segment) => segment.replace('{', "{{").replace('}', "}}"),
+            // Static segments pass through to the `write!` format string
+            // unmodified: matchit and `format!` share the `{{`/`}}` escape
+            // syntax, so a pattern segment like `{{x}}` — which matchit
+            // matches as the literal text `{x}` — renders as exactly that
+            // literal here, and a link built from it reaches the route.
+            // (Re-escaping would double the braces and build links the
+            // router 404s.) A lone brace in a static segment is an
+            // invalid format literal — a compile error — and matchit
+            // rejects such patterns at registration anyway, so it never
+            // reaches a working app.
+            Segment::Static(segment) => segment.clone(),
         })
         .collect::<Vec<_>>()
         .join("/")
@@ -406,6 +429,17 @@ fn parse_path(path: &LitStr) -> syn::Result<Vec<Segment>> {
                 })
                 .map(|capture| capture.strip_prefix('*').unwrap_or(capture))
             {
+                // Capture names become identifiers in the generated
+                // destructuring and format arguments, so validate them here:
+                // an invalid name (e.g. `{post-id}`) must surface as an
+                // error spanned on the path literal, not as a proc-macro
+                // panic in `format_ident!` further down.
+                if syn::parse_str::<syn::Ident>(capture).is_err() {
+                    return Err(syn::Error::new_spanned(
+                        path,
+                        format!("path capture `{capture}` is not a valid identifier"),
+                    ));
+                }
                 Ok(Segment::Capture(capture.to_owned(), path.span()))
             } else {
                 Ok(Segment::Static(segment.to_owned()))

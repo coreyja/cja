@@ -194,6 +194,71 @@ proptest! {
     }
 }
 
+/// A plain unit-struct route (no params): the built link must reach its
+/// handler through the router. This is the route shape cja.app (`Landing`,
+/// `Status`) and scaffolded apps (`Home`) use for their own routes, so the
+/// declare → register → build → request flow needs coverage on the success
+/// path, not just rendering.
+#[tokio::test]
+async fn unit_route_built_link_hits_its_handler() {
+    #[derive(TypedPath)]
+    #[typed_path("/status")]
+    struct Status;
+
+    async fn status(_: Status) -> &'static str {
+        "up"
+    }
+
+    let url = Status.to_string();
+    assert_eq!(url, "/status");
+    let router: Router = Router::new().typed_get(status);
+    let response = router
+        .oneshot(Request::get(url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "up");
+}
+
+/// Unit-struct routes compose under `.nest()`: axum 0.8's `nest` strips the
+/// prefix from the request URI before handlers run (`StripPrefix` in
+/// `path_router.rs`), so the extractor's path comparison sees the nested
+/// remainder and matches. The bare path misses the router entirely.
+#[tokio::test]
+async fn unit_route_composes_under_nest() {
+    #[derive(TypedPath)]
+    #[typed_path("/health")]
+    struct Health;
+
+    async fn health(_: Health) -> &'static str {
+        "healthy"
+    }
+
+    let router: Router = Router::new().nest("/api", Router::new().typed_get(health));
+
+    let response = router
+        .clone()
+        .oneshot(Request::get("/api/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "healthy");
+
+    // The nested route only exists under the prefix: the bare path misses
+    // the router's route table entirely (404 before the handler runs).
+    let response = router
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
 /// Pinned review finding (round 1): a static segment with matchit-escaped
 /// literal braces (`{{x}}` matches the literal text `{x}`) must build a link
 /// that reaches its handler. The `{{`/`}}` escape is the same in matchit and
