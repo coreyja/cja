@@ -193,3 +193,54 @@ proptest! {
         prop_assert_eq!(body.as_ref(), slug.as_bytes());
     }
 }
+
+/// Pinned review finding (round 1): a static segment with matchit-escaped
+/// literal braces (`{{x}}` matches the literal text `{x}`) must build a link
+/// that reaches its handler. The `{{`/`}}` escape is the same in matchit and
+/// in `format!`, so the static segment needs no extra escaping; re-escaping
+/// it renders `/lit/{{x}}/7`, which the router 404s.
+#[tokio::test]
+async fn literal_brace_segment_link_hits_its_handler() {
+    #[derive(TypedPath, Deserialize)]
+    #[typed_path("/lit/{{x}}/{id}")]
+    struct Braced {
+        id: u32,
+    }
+
+    async fn braced(b: Braced) -> String {
+        b.id.to_string()
+    }
+
+    let url = Braced { id: 7 }.to_string();
+    assert_eq!(url, "/lit/{x}/7");
+    let router: Router = Router::new().typed_get(braced);
+    let response = router
+        .oneshot(Request::get(url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// Pinned review finding (round 1): the unit-struct extractor compares the
+/// request path against the raw matchit pattern, so a unit route with an
+/// escaped literal brace builds the right link (`/unit/{x}`) and then rejects
+/// it with 404.
+#[tokio::test]
+async fn literal_brace_unit_route_link_hits_its_handler() {
+    #[derive(TypedPath)]
+    #[typed_path("/unit/{{x}}")]
+    struct UnitBraced;
+
+    async fn unit_braced(_: UnitBraced) -> &'static str {
+        "unit"
+    }
+
+    let url = UnitBraced.to_string();
+    assert_eq!(url, "/unit/{x}");
+    let router: Router = Router::new().typed_get(unit_braced);
+    let response = router
+        .oneshot(Request::get(url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
