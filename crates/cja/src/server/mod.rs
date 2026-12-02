@@ -13,6 +13,34 @@
 //! }
 //! ```
 //!
+//! # Typed routes
+//!
+//! For routes whose links you also build in code, declare them as typed
+//! paths: one struct registers the handler (`RouterExt::typed_get` from
+//! `cja::server::routes`) and builds its URL (`PostShow { id }.to_string()`),
+//! so a rename breaks the build instead of shipping a 404:
+//!
+//! ```rust,ignore
+//! use cja::server::routes::{RouterExt, TypedPath};
+//!
+//! #[derive(TypedPath, serde::Deserialize)]
+//! #[typed_path("/posts/{id}")]
+//! struct PostShow {
+//!     id: i64,
+//! }
+//!
+//! async fn show(p: PostShow) -> String {
+//!     p.id.to_string()
+//! }
+//!
+//! fn routes() -> axum::Router {
+//!     axum::Router::new().typed_get(show)
+//! }
+//! ```
+//!
+//! See `cja::server::routes` for query parameters, mixing with plain
+//! `.route()` calls, and per-host routers.
+//!
 //! # Sessions (`postgres` feature)
 //!
 //! With `postgres`, implement `session::AppSession` for your session type, then use
@@ -73,6 +101,8 @@ mod app;
 pub use app::App;
 
 pub mod page;
+
+pub mod routes;
 
 #[cfg(feature = "postgres")]
 pub mod session;

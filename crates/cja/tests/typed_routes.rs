@@ -1,0 +1,156 @@
+//! Integration tests for `cja::server::routes`.
+//!
+//! These live outside the cja crate on purpose: the derive's generated impls
+//! are `::cja`-rooted, and a crate is not in its own extern prelude.
+
+use axum::{Router, body::Body, routing::get};
+use cja::server::App;
+use cja::server::routes::{RouterExt, TypedPath};
+use http::{Request, StatusCode};
+use proptest::prelude::*;
+use serde::{Deserialize, Serialize};
+use tower::ServiceExt as _;
+
+#[derive(TypedPath, Deserialize)]
+#[typed_path("/posts/{slug}")]
+struct PostShow {
+    slug: String,
+}
+
+async fn show(p: PostShow) -> String {
+    p.slug
+}
+
+/// The headline behavior: a link built from the route struct, hit through
+/// the router, reaches its handler.
+#[tokio::test]
+async fn a_built_link_hits_its_handler() {
+    let router: Router = Router::new().typed_get(show);
+    let response = router
+        .oneshot(
+            Request::get(PostShow { slug: "42".into() }.to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "42");
+}
+
+/// Typed and plain string routes share one router, so an app can migrate one
+/// route at a time.
+#[tokio::test]
+async fn typed_and_plain_routes_share_a_router() {
+    async fn plain() -> &'static str {
+        "plain"
+    }
+    let router: Router = Router::new().typed_get(show).route("/plain", get(plain));
+
+    for (url, expected) in [("/posts/typed", "typed"), ("/plain", "plain")] {
+        let response = router
+            .clone()
+            .oneshot(Request::get(url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{url}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(body.to_vec()).unwrap(), expected);
+    }
+}
+
+/// The deterministic encoding anchor: `/`, space, and non-ASCII all
+/// percent-encode; unreserved characters stay raw.
+#[test]
+fn links_percent_encode_params() {
+    assert_eq!(
+        PostShow { slug: "a b/c?d#e%20döß".into() }.to_string(),
+        "/posts/a%20b%2Fc%3Fd%23e%2520d%C3%B6%C3%9F"
+    );
+}
+
+/// Query params ride along typed: `with_query_params` appends any
+/// `Serialize` struct after the path.
+#[test]
+fn query_params_are_typed() {
+    #[derive(TypedPath)]
+    #[typed_path("/posts")]
+    struct PostIndex;
+
+    #[derive(Serialize)]
+    struct Pagination {
+        page: u32,
+    }
+
+    // The leading `?&` is the URL-spec-legal quirk upstream documents —
+    // asserted verbatim so a dependency change can't silently alter it.
+    assert_eq!(
+        PostIndex
+            .with_query_params(Pagination { page: 3 })
+            .to_uri()
+            .to_string(),
+        "/posts?&page=3"
+    );
+}
+
+/// Typed routes bind to per-host routers (`App::host`): the engine host
+/// serves the route, the default router does not.
+#[tokio::test]
+async fn typed_route_binds_to_a_host_router() {
+    let app = App::new(Router::new().route("/", get(|| async { "site" })))
+        .host(["engine.example.com"], Router::new().typed_get(show));
+    let router = app.into_router();
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get(PostShow { slug: "hosted".into() }.to_string())
+                .header("host", "engine.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "hosted");
+
+    // Same path, different host: the default router has no `/posts/{slug}`.
+    let response = router
+        .oneshot(
+            Request::get(PostShow { slug: "hosted".into() }.to_string())
+                .header("host", "example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+proptest! {
+    #[test]
+    fn slug_round_trips(slug in "[^\\x00]{1,64}") {
+        let router: Router = Router::new().typed_get(show);
+        let url = PostShow { slug: slug.clone() }.to_string();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let response = rt
+            .block_on(router.oneshot(Request::get(url).body(Body::empty()).unwrap()))
+            .unwrap();
+        prop_assert_eq!(response.status(), StatusCode::OK);
+        let body = rt
+            .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+            .unwrap();
+        prop_assert_eq!(body.as_ref(), slug.as_bytes());
+    }
+}

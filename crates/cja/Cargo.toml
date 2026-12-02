@@ -42,6 +42,8 @@ url = "2"
 # <= 0.1.88; the lockfile resolves 0.1.92 — don't let a cargo update regress it.
 async-trait.workspace = true
 axum.workspace = true
+axum-extra.workspace = true
+cja-macros = { path = "../cja-macros" }
 sqlx = { workspace = true, optional = true }
 tokio.workspace = true
 tracing.workspace = true
@@ -72,6 +74,8 @@ tokio-util.workspace = true
 
 [dev-dependencies]
 proptest = "1.12"
+trybuild = "1"
+rustversion = "1"
 reqwest = { workspace = true, features = ["cookies"] }
 # Paused-clock tests for the shutdown supervisor.
 tokio = { workspace = true, features = ["test-util"] }

@@ -1,0 +1,5 @@
+error[E0063]: missing field `id` in initializer of `PostShow`
+  --> tests/ui/fail/missing_field.rs:11:13
+   |
+11 |     let _ = PostShow {}.to_string();
+   |             ^^^^^^^^ missing `id`
