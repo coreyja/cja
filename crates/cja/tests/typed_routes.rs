@@ -64,21 +64,47 @@ async fn typed_and_plain_routes_share_a_router() {
     }
 }
 
-/// The deterministic encoding anchor: `/`, space, and non-ASCII all
-/// percent-encode; unreserved characters stay raw.
+/// The deterministic encoding anchor: `/`, space, non-ASCII, and backslash
+/// all percent-encode; unreserved characters stay raw.
 #[test]
 fn links_percent_encode_params() {
     assert_eq!(
         PostShow {
-            slug: "a b/c?d#e%20döß".into()
+            slug: "a b/c?d#e%20döß\\".into()
         }
         .to_string(),
-        "/posts/a%20b%2Fc%3Fd%23e%2520d%C3%B6%C3%9F"
+        "/posts/a%20b%2Fc%3Fd%23e%2520d%C3%B6%C3%9F%5C"
     );
 }
 
-/// Query params ride along typed: `with_query_params` appends any
-/// `Serialize` struct after the path.
+/// Browsers treat a raw `\` as `/` in http(s) paths, so a first-segment link
+/// like `/\evil.com` would resolve to `//evil.com` — a different origin
+/// (rust-url uses `SPECIAL_PATH_SEGMENT` = `PATH_SEGMENT` + `\` for
+/// http(s) paths for exactly this reason). Backslashes in parameters must
+/// percent-encode, and the encoded link must still round-trip through the
+/// router to the original value.
+#[tokio::test]
+async fn backslash_param_encodes_and_round_trips() {
+    let router: Router = Router::new().typed_get(show);
+    let url = PostShow {
+        slug: "\\evil.com".into(),
+    }
+    .to_string();
+    assert_eq!(url, "/posts/%5Cevil.com");
+    let response = router
+        .oneshot(Request::get(url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "\\evil.com");
+}
+
+/// Query params ride along typed: `with_query_params` appends a flat struct
+/// of scalars, `Option`s, or `Vec`s after the path. Other shapes (nested
+/// structs, maps, non-struct values) panic when rendered.
 #[test]
 fn query_params_are_typed() {
     #[derive(TypedPath)]
@@ -223,10 +249,14 @@ async fn unit_route_built_link_hits_its_handler() {
     assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "up");
 }
 
-/// Unit-struct routes compose under `.nest()`: axum 0.8's `nest` strips the
-/// prefix from the request URI before handlers run (`StripPrefix` in
+/// Under `.nest()` the EXTRACTOR works — axum 0.8's `nest` strips the prefix
+/// from the request URI before handlers run (`StripPrefix` in
 /// `path_router.rs`), so the extractor's path comparison sees the nested
-/// remainder and matches. The bare path misses the router entirely.
+/// remainder and matches — but links built from the route struct never
+/// include the nest prefix: `Health.to_string()` is `/health`, which this
+/// router 404s. Routes whose links must work should declare the full path on
+/// the struct and register it with `.merge()` or on the top-level (or a
+/// host) router instead.
 #[tokio::test]
 async fn unit_route_composes_under_nest() {
     #[derive(TypedPath)]
@@ -286,10 +316,12 @@ async fn literal_brace_segment_link_hits_its_handler() {
     assert_eq!(response.status(), StatusCode::OK);
 }
 
-/// Pinned review finding (round 1): the unit-struct extractor compares the
-/// request path against the raw matchit pattern, so a unit route with an
-/// escaped literal brace builds the right link (`/unit/{x}`) and then rejects
-/// it with 404.
+/// Pinned review finding (round 1): the unit-struct extractor must compare
+/// the request path against the literal text the route matches — matchit's
+/// `{{`/`}}` escapes resolved — not the raw `TypedPath::PATH` pattern. A
+/// unit route with an escaped literal brace builds the link `/unit/{x}`,
+/// and the extractor accepts that path (comparing against the raw pattern
+/// would reject it with 404).
 #[tokio::test]
 async fn literal_brace_unit_route_link_hits_its_handler() {
     #[derive(TypedPath)]
@@ -308,4 +340,33 @@ async fn literal_brace_unit_route_link_hits_its_handler() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// A capture field named `f` must not collide with the generated `Display`
+/// implementation's formatter parameter — the generated code reserves the
+/// `__cja_` prefix for its own bindings, so any field name works.
+#[tokio::test]
+async fn capture_named_f_builds_and_serves() {
+    #[derive(TypedPath, Deserialize)]
+    #[typed_path("/files/{f}")]
+    struct FileRoute {
+        f: String,
+    }
+
+    async fn file(r: FileRoute) -> String {
+        r.f
+    }
+
+    let router: Router = Router::new().typed_get(file);
+    let url = FileRoute { f: "a.txt".into() }.to_string();
+    assert_eq!(url, "/files/a.txt");
+    let response = router
+        .oneshot(Request::get(url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "a.txt");
 }

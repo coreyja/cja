@@ -36,7 +36,7 @@ pub fn router(app_state: AppState) -> Result<Router, cja::assets::AssetError> {
 }
 
 async fn landing(_: Landing) -> impl IntoResponse {
-    cja::product_event!(name: "page_view", user_id: None, message: "Page view", properties: { path = "/" });
+    cja::product_event!(name: "page_view", user_id: None, message: "Page view", properties: { path = Landing::PATH });
     templates::landing_page()
 }
 

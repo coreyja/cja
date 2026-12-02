@@ -96,6 +96,10 @@ axum-macros' derive in the macro namespace) shadowed in the macro namespace
 by an explicit re-export of cja's derive — two plain `pub use` statements
 would collide (E0252) in the macro namespace.
 
+The derive supports only `#[typed_path(...)]`; axum-extra's `rejection(...)`
+attribute (advertised by the re-exported trait's rustdoc) is not supported —
+handler-side rejections use the default `PathRejection`.
+
 ## Key Traits
 
 ### `AppState` (`app_state.rs`)

@@ -235,9 +235,9 @@ See `crates/cja.app/` in the repository for a complete working example.
 
 ## Typed Routes
 
-One declaration registers a route and builds links to it, so renaming a
-route or changing its params breaks the build at every link site instead of
-shipping a 404:
+One declaration registers a route and builds links to it, so renaming or
+deleting the route struct, or changing its params, breaks the build at every
+link site instead of shipping a 404:
 
 ```rust
 use cja::server::routes::{RouterExt, TypedPath};
@@ -258,13 +258,15 @@ fn routes() -> axum::Router {
 }
 
 // elsewhere: a compile-checked link
-let url = PostShow { id: 42 }.to_string(); // "/posts/42"
+fn post_url() -> String {
+    PostShow { id: 42 }.to_string() // "/posts/42"
+}
 ```
 
-Query params are typed too:
+Query params are typed too — a flat struct of scalars, `Option`s, or `Vec`s:
 
 ```rust
-use cja::server::routes::{TypedPath};
+use cja::server::routes::TypedPath;
 use serde::Serialize;
 
 #[derive(TypedPath)]
@@ -276,23 +278,45 @@ struct Pagination {
     page: u32,
 }
 
-let url = PostIndex.with_query_params(Pagination { page: 3 }).to_uri();
-// "/posts?&page=3"
+fn posts_url() -> String {
+    PostIndex
+        .with_query_params(Pagination { page: 3 })
+        .to_uri()
+        .to_string() // "/posts?&page=3"
+}
 ```
+
+Anything `serde_html_form` cannot serialize as form fields (nested structs,
+maps, non-struct values) panics when the URL is rendered — keep query
+structs flat.
 
 Notes:
 
 - Params are percent-encoded when building links; a slug with `/`, a space,
-  or non-ASCII round-trips. An empty param value builds a trailing slash
-  that matches no capture segment (the route 404s).
-- Rename or remove a route, or change a param's type, and every link site
-  stops compiling.
+  a backslash, or non-ASCII round-trips. An empty param value in a trailing
+  capture builds a trailing slash that matches no capture segment (the
+  route 404s). An empty value in the FIRST capture builds `//rest` — a
+  protocol-relative URL the browser sends to a different origin — so never
+  build links from empty parameter values.
+- Rename or delete the route STRUCT, or change a param's type, and every
+  link site stops compiling. Dropping just the `.typed_get(...)`
+  registration — or registering a route on the wrong `App::host` router —
+  still compiles and 404s.
 - Handlers take the path struct as their first argument; other extractors
   (`State`, `Session`, …) follow it.
 - Typed and plain `.route()` calls mix on one router — migrate one route at
   a time.
 - Works on `App::host` per-host routers.
+- Built links never include `.nest()` prefixes: `.nest("/api",
+  Router::new().typed_get(health))` serves `/api/health` while the built
+  link is `/health`. When links to a route must work, declare the full path
+  on the struct and register it with `.merge()` or on the top-level (or a
+  host) router instead of under `.nest()` — the extractor works under
+  `.nest()`, but link building omits the prefix.
 - Named and tuple structs need `serde::Deserialize`; unit structs don't.
+- The cja `TypedPath` derive does not support axum-extra's `rejection(...)`
+  attribute (the re-exported trait's rustdoc advertises it); handler-side
+  rejections use the default `PathRejection`.
 - Query params need no extra import — the `TypedPath` import brings the
   trait.
 - Apps need **no** `axum-extra` dependency of their own (cja owns the

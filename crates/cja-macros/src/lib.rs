@@ -250,6 +250,10 @@ fn typed_path_impl(ident: &syn::Ident, path: &LitStr) -> TokenStream {
 /// The `Display` implementation shared by named and tuple structs: renders
 /// the path, percent-encoding every parameter through `cja`'s `PATH_SEGMENT`
 /// set.
+///
+/// Generated bindings reserve the `__cja_` prefix: the formatter parameter
+/// cannot be named `f`, or a capture named `f` would shadow it inside the
+/// destructuring (an error pointing into generated code).
 fn param_display_impl(
     ident: &syn::Ident,
     path: &LitStr,
@@ -262,10 +266,10 @@ fn param_display_impl(
         impl ::std::fmt::Display for #ident {
             #[allow(clippy::unnecessary_to_owned)]
             #[allow(clippy::implicit_clone)]
-            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+            fn fmt(&self, __cja_formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                 let Self { #destructure_self } = self;
                 write!(
-                    f,
+                    __cja_formatter,
                     #format_str,
                     #(
                         #captures = ::cja::server::routes::__private::utf8_percent_encode(
@@ -282,6 +286,9 @@ fn param_display_impl(
 /// The `FromRequestParts` implementation shared by named and tuple structs:
 /// delegates to `axum::extract::Path<Self>`, so the struct must implement
 /// `serde::Deserialize`.
+///
+/// Generated bindings reserve the `__cja_` prefix so they can never collide
+/// with user-named captures in future edits to this impl.
 fn param_from_request_impl(ident: &syn::Ident) -> TokenStream {
     quote! {
         #[automatically_derived]
@@ -293,15 +300,15 @@ fn param_from_request_impl(ident: &syn::Ident) -> TokenStream {
                 as ::cja::server::routes::__private::FromRequestParts<S>>::Rejection;
 
             async fn from_request_parts(
-                parts: &mut ::cja::server::routes::__private::http::request::Parts,
-                state: &S,
+                __cja_parts: &mut ::cja::server::routes::__private::http::request::Parts,
+                __cja_state: &S,
             ) -> ::std::result::Result<Self, Self::Rejection> {
                 <::cja::server::routes::__private::Path<Self>
                     as ::cja::server::routes::__private::FromRequestParts<S>>::from_request_parts(
-                        parts, state,
+                        __cja_parts, __cja_state,
                     )
                     .await
-                    .map(|path| path.0)
+                    .map(|__cja_path| __cja_path.0)
             }
         }
     }
@@ -311,8 +318,8 @@ fn unit_display_impl(ident: &syn::Ident, path: &LitStr) -> TokenStream {
     quote_spanned! {path.span()=>
         #[automatically_derived]
         impl ::std::fmt::Display for #ident {
-            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-                write!(f, #path)
+            fn fmt(&self, __cja_formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                write!(__cja_formatter, #path)
             }
         }
     }
@@ -323,8 +330,13 @@ fn unit_display_impl(ident: &syn::Ident, path: &LitStr) -> TokenStream {
 /// with its `{{`/`}}` escapes resolved (`__UNESCAPED_PATH`), not the raw
 /// `TypedPath::PATH` pattern, because `parts.uri.path()` contains the
 /// literal text the route matches. (axum 0.8's `nest` strips the prefix
-/// from the request URI before handlers run, so nested unit routes see the
-/// nested remainder and compose.)
+/// from the request URI before handlers run, so the EXTRACTOR works for a
+/// route registered under `.nest()`; links built from the struct never
+/// include the nest prefix, so a route whose links must work should declare
+/// its full path and register it un-nested or via `.merge()`.)
+///
+/// Generated bindings reserve the `__cja_` prefix so they cannot collide
+/// with user-named captures.
 fn unit_from_request_impl(ident: &syn::Ident, path: &LitStr) -> TokenStream {
     let unescaped_path = unescape_matchit_braces(&path.value());
     quote_spanned! {path.span()=>
@@ -347,10 +359,10 @@ fn unit_from_request_impl(ident: &syn::Ident, path: &LitStr) -> TokenStream {
             // compiling on toolchains that don't know the lint yet.
             #[allow(unknown_lints, clippy::unused_async_trait_impl)]
             async fn from_request_parts(
-                parts: &mut ::cja::server::routes::__private::http::request::Parts,
+                __cja_parts: &mut ::cja::server::routes::__private::http::request::Parts,
                 _state: &S,
             ) -> ::std::result::Result<Self, Self::Rejection> {
-                if parts.uri.path() == Self::__UNESCAPED_PATH {
+                if __cja_parts.uri.path() == Self::__UNESCAPED_PATH {
                     Ok(Self)
                 } else {
                     Err(::cja::server::routes::__private::http::StatusCode::NOT_FOUND)
@@ -434,6 +446,19 @@ fn parse_path(path: &LitStr) -> syn::Result<Vec<Segment>> {
                 // an invalid name (e.g. `{post-id}`) must surface as an
                 // error spanned on the path literal, not as a proc-macro
                 // panic in `format_ident!` further down.
+                //
+                // Raw identifiers (`{r#type}`) parse as valid `syn::Ident`s
+                // but are not supported in `write!` format strings ("raw
+                // identifiers are not supported"), so they are rejected
+                // here with a clear message instead.
+                if capture.starts_with("r#") {
+                    return Err(syn::Error::new_spanned(
+                        path,
+                        format!(
+                            "path capture `{capture}` is a raw identifier, which is not supported; rename the field",
+                        ),
+                    ));
+                }
                 if syn::parse_str::<syn::Ident>(capture).is_err() {
                     return Err(syn::Error::new_spanned(
                         path,
