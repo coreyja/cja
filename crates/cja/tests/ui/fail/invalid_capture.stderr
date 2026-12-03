@@ -1,0 +1,5 @@
+error: path capture `post-id` is not a valid identifier
+ --> tests/ui/fail/invalid_capture.rs:4:14
+  |
+4 | #[typed_path("/posts/{post-id}")]
+  |              ^^^^^^^^^^^^^^^^^^

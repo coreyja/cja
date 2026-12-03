@@ -49,6 +49,7 @@ tracing-subscriber = { version = "0.3.16", features = ["env-filter", "json"] }
 tracing-tree = "0.4.1"
 
 axum = "0.8.4"
+axum-extra = { version = "0.10.3", default-features = false, features = ["typed-routing"] }
 async-trait = "0.1.77"
 maud = { version = "0.27.0", features = ["axum"] }
 tokio-util = { version = "0.7", features = ["rt"] }

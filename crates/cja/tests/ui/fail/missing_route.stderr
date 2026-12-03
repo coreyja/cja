@@ -1,0 +1,5 @@
+error[E0422]: cannot find struct, variant or union type `PostPage` in this scope
+  --> tests/ui/fail/missing_route.rs:13:13
+   |
+13 |     let _ = PostPage { id: 1 }.to_string();
+   |             ^^^^^^^^ not found in this scope

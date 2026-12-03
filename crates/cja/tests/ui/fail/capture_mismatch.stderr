@@ -1,0 +1,11 @@
+error: path capture `team_id` has no matching field
+ --> tests/ui/fail/capture_mismatch.rs:4:14
+  |
+4 | #[typed_path("/users/{id}/teams/{team_id}")]
+  |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: field `team_id` has no matching capture in the path
+  --> tests/ui/fail/capture_mismatch.rs:13:5
+   |
+13 |     team_id: u32,
+   |     ^^^^^^^
