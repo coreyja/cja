@@ -330,7 +330,22 @@ fn unreachable_capture_does_not_delay_emission() {
                 for marker in 0..2000 {
                     cja::product_event!(name: "prompt_event", user_id: None, message: "Prompt event", properties: { marker = marker });
                 }
-                assert!(start.elapsed() < Duration::from_millis(200));
+                // Non-blocking budget, not a throughput gate: emission must not stall
+                // on the unreachable transport. CI's debug profile costs ~125 µs/event
+                // through the tracing stack (run 47109160695's failing loops measured
+                // 249/265 ms by log timestamps), so the old 200 ms bound sat at the
+                // runner's cost and flipped with load. 600 ms holds ~2.3x headroom over
+                // the worst observed CI loop and fails any sustained per-emission
+                // regression of ~300 µs/event or more (a planted 2 ms/event sleep fails
+                // at ~5.2 s). It does not gate a fast-failing sync send to this refused
+                // port (~12 µs/event planted, passes): that class is gated by
+                // delayed_500_does_not_delay_emission's 250 ms mock delay.
+                let elapsed = start.elapsed();
+                assert!(
+                    elapsed < Duration::from_millis(600),
+                    "2000 product_event! emissions took {elapsed:?} ({:?}/event), over the 600ms non-blocking budget",
+                    elapsed / 2000
+                );
             }],
             |_| {},
         );
@@ -360,7 +375,17 @@ fn delayed_500_does_not_delay_emission() {
                 for marker in 0..50 {
                     cja::product_event!(name: "prompt_event", user_id: None, message: "Prompt event", properties: { marker = marker });
                 }
-                assert!(start.elapsed() < Duration::from_millis(50));
+                // Emission must not wait on the transport's response: the mock
+                // answers after 250 ms, so a blocking send costs >= 12.5 s for 50
+                // events and fails this bound by ~250x (verified with a planted
+                // sync send). The loop's own cost is ~6.5 ms on the slowest observed
+                // CI runner (~7.5x headroom).
+                let elapsed = start.elapsed();
+                assert!(
+                    elapsed < Duration::from_millis(50),
+                    "50 product_event! emissions took {elapsed:?} ({:?}/event), over the 50ms non-blocking budget",
+                    elapsed / 50
+                );
             }],
             |_| {},
         );
