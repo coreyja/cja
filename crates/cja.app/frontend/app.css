@@ -452,3 +452,15 @@ section {
     padding: 12px 0;
     border-bottom: 1px solid var(--dark-elevated);
 }
+
+.demo { max-width: 38rem; margin: auto; padding: 2rem 1rem; overflow-wrap: anywhere; }
+.demo h1, .demo h2 { font-weight: 700; margin-top: 1rem; font-size: 1.4rem; }
+.demo h1 { font-size: 2.3rem; }
+.demo p { margin-bottom: .8rem; }
+.demo section { background: var(--dark-surface); padding: 1.2rem; border: 1px solid var(--berry-glow); border-radius: 1rem; margin-top: 1.3rem; }
+.demo a, .demo button { display: inline-flex; align-items: center; min-height: 44px; max-width: 100%; }
+.demo a { color: var(--berry); text-decoration: underline; }
+.demo button { cursor: pointer; padding: .5rem 1rem; border-radius: .6rem; margin: 0 .5rem .6rem 0; background: var(--berry); color: var(--dark); font-weight: 700; }
+.demo button[hidden] { display: none; }
+.demo button:disabled { opacity: .6; }
+.demo :focus-visible { outline: 3px solid white; outline-offset: 3px; }

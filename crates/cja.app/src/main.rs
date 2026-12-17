@@ -10,6 +10,8 @@ use cja::{
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tracing::{error, info};
 
+mod demo;
+mod demo_logging;
 mod heartbeat;
 mod routes;
 mod templates;
@@ -17,6 +19,7 @@ cja::include_assets!(site_assets);
 
 #[derive(Clone)]
 pub(crate) struct AppState {
+    demo: std::sync::Arc<demo::Demo>,
     db: sqlx::PgPool,
     cookie_key: CookieKey,
     heartbeat_schedule: cja::cron::Schedule,
@@ -28,6 +31,7 @@ impl AppState {
         let cookie_key = CookieKey::from_env_or_generate()?;
 
         Ok(Self {
+            demo: std::sync::Arc::new(demo::Demo::from_env()?),
             db,
             cookie_key,
             heartbeat_schedule,
@@ -113,6 +117,7 @@ pub async fn migrate(pool: &PgPool) -> cja::Result<()> {
 async fn run_application() -> cja::Result<()> {
     let telemetry_handle = TracingConfig::new("cja-site")
         .version(env!("CARGO_PKG_VERSION"))
+        .stdout_layer(demo_logging::layer())
         .init()?;
 
     // Hold the outcome while telemetry flushes, so an early `?` inside
@@ -150,6 +155,22 @@ async fn run_tasks() -> cja::Result<()> {
 
     if is_feature_enabled("SERVER") {
         info!("Server Enabled");
+        let pool = app_state.db.clone();
+        let token = supervisor.shutdown_token();
+        supervisor.spawn("demo-cleanup", async move {
+            let mut timer = tokio::time::interval(std::time::Duration::from_secs(300));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    () = token.cancelled() => return Ok(()),
+                    _ = timer.tick() => {
+                        if demo::store::sweep(&pool).await.is_err() {
+                            error!("Demo cleanup failed");
+                        }
+                    }
+                }
+            }
+        });
         let router = routes::router(app_state.clone())?;
         supervisor.spawn(
             "server",
