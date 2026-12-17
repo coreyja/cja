@@ -1044,14 +1044,19 @@ dependencies = [
  "axum",
  "cja",
  "cja-build",
+ "cja-passkey",
  "maud",
  "serde",
  "serde_json",
  "sqlx",
  "tokio",
+ "tower",
  "tower-http",
  "tracing",
+ "tracing-subscriber",
+ "tracing-tree",
  "uuid",
+ "webauthn-authenticator-rs",
 ]
 
 [[package]]

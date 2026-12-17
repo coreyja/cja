@@ -122,6 +122,7 @@ fn hero_section() -> Markup {
                     p class="hero-tagline" {
                         "A Rust web framework that handles the boring-but-critical infrastructure so you can focus on your app."
                     }
+                    a class="accent" href=(crate::demo::Page) { "Try the passkey demo →" }
                     div class="hero-code" {
                         (code_block(r#"#[derive(Clone)]
 struct App { db: PgPool, cookie_key: CookieKey }
@@ -388,6 +389,55 @@ fn server_icon() -> Markup {
     PreEscaped(r#"<svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>"#.to_string())
 }
 
+pub fn unavailable(delay: &str) -> Markup {
+    base_layout(
+        "Passkeys · CJA",
+        &html! {
+        main.demo{
+        h1{"The demo page can’t load yet"}
+        p{"The service is busy or temporarily unavailable. Try again in " (delay) " seconds."}
+        a href=(crate::demo::Page){"Retry"} " · " a href=(crate::routes::Landing){"CJA home"}
+        }
+        },
+    )
+}
+
+pub fn passkeys(csrf: uuid::Uuid, user: Option<String>) -> Markup {
+    use crate::demo::{
+        Client, Delete, LoginFinish, LoginStart, Logout, Module, Page, SignupFinish, SignupStart,
+    };
+    base_layout(
+        "Passkeys · CJA",
+        &html! {
+        main.demo data-csrf=(csrf) data-client=(Client) data-signup-start=(SignupStart) data-signup-finish=(SignupFinish)
+         data-login-start=(LoginStart) data-login-finish=(LoginFinish) data-logout=(Logout) data-delete=(Delete){
+         a href=(crate::routes::Landing){"← CJA home"}
+         h1{"Try passkeys"}
+         p{"Create a disposable account, sign out, then use the same passkey to come back. This demo grants no other access."}
+         section {
+         @if let Some(name)=user {
+         p{"Signed in as " strong{(name)}}
+         button data-action="logout"{"Sign out"}
+         button data-action="delete"{"Delete demo account"}
+         } @else {
+         button data-action="signup"{"Create passkey"}
+         button data-action="login"{"Sign in with passkey"}
+         }
+         button id="cancel" hidden{"Cancel"}
+         p role="status" aria-live="polite"{"Ready"}
+         a href=(Page){"Reload demo"}
+         noscript{" Enable JavaScript to use the demo."}
+         }
+         h2{"What gets saved?"}
+         p{"For 24 hours we keep a random ID shown as a demo alias, public credential data and a signature counter. Your private key stays with your provider."}
+         p{"Challenges expire after 5 minutes. A session cookie identifies this browser for 15 minutes before sign-in or up to an hour after."}
+         p{"Signing out ends this session. Deleting removes the account, registration and all its sessions. After deletion, expiry or unfinished signup, remove the matching CJA demo entry from your device or password manager."}
+         a href="https://github.com/coreyja/cja/tree/main/crates/cja.app/src/demo"{"View the Rust integration →"}
+         script type="module" src=(Module){}
+        }
+        },
+    )
+}
 #[cfg(test)]
 mod tests {
     #[test]

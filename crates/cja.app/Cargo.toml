@@ -6,6 +6,10 @@ edition.workspace = true
 authors.workspace = true
 
 [dependencies]
+cja-passkey = { path = "../cja-passkey" }
+serde_json.workspace = true
+tracing-subscriber.workspace = true
+tracing-tree.workspace = true
 cja = { path = "../cja" }
 
 axum.workspace = true
@@ -26,4 +30,5 @@ workspace = true
 cja-build = { path = "../cja-build" }
 
 [dev-dependencies]
-serde_json.workspace = true
+tower = { version = "0.5.2", features = ["util"] }
+webauthn-authenticator-rs = { version = "=0.5.5", features = ["softpasskey"] }
