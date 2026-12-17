@@ -1,0 +1,29 @@
+[package]
+name = "cja-passkey"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sqlx.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+uuid.workspace = true
+base64.workspace = true
+jiff.workspace = true
+jiff-sqlx.workspace = true
+tracing.workspace = true
+url = "2"
+thiserror = "2"
+color-eyre = "0.6"
+webauthn-rs = { version = "=0.5.5", features = ["danger-allow-state-serialisation", "conditional-ui"] }
+webauthn-rs-proto = "=0.5.5"
+
+[dev-dependencies]
+ring = "0.17"
+serde_cbor_2 = "0.13"
+tokio.workspace = true
+webauthn-authenticator-rs = { version = "=0.5.5", features = ["softpasskey"] }
