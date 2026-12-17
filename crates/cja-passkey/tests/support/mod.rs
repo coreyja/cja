@@ -3,7 +3,9 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use url::Url;
 use uuid::Uuid;
-use webauthn_authenticator_rs::{WebauthnAuthenticator, softpasskey::SoftPasskey};
+use webauthn_authenticator_rs::{
+    AuthenticatorBackend, WebauthnAuthenticator, softpasskey::SoftPasskey,
+};
 
 pub fn origin() -> Url {
     "https://login.example.com".parse().unwrap()
@@ -44,7 +46,7 @@ pub async fn signup(
     keys: &Passkeys,
     s: Uuid,
     owner: Uuid,
-    d: &mut Device,
+    d: &mut WebauthnAuthenticator<impl AuthenticatorBackend>,
 ) -> RegisterPublicKeyCredential {
     let opts = keys
         .start_signup(pool, s, owner, "alice", "Alice", json!({"app":42}))
@@ -60,7 +62,12 @@ pub async fn attach(tx: &mut Transaction<'_, Postgres>, proof: VerifiedRegistrat
         .unwrap();
     proof.insert(tx, "  ").await.unwrap()
 }
-pub async fn enrolled(pool: &PgPool, keys: &Passkeys, s: Uuid, d: &mut Device) -> (Uuid, Uuid) {
+pub async fn enrolled(
+    pool: &PgPool,
+    keys: &Passkeys,
+    s: Uuid,
+    d: &mut WebauthnAuthenticator<impl AuthenticatorBackend>,
+) -> (Uuid, Uuid) {
     let owner = Uuid::new_v4();
     let response = signup(pool, keys, s, owner, d).await;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
@@ -83,6 +90,13 @@ pub async fn assertion(
     d: &mut Device,
 ) -> PublicKeyCredential {
     let opts = keys.start_login(pool, s, true).await.unwrap();
+    sign(pool, opts, d).await
+}
+pub async fn sign(
+    pool: &PgPool,
+    opts: RequestChallengeResponse,
+    d: &mut Device,
+) -> PublicKeyCredential {
     let mut client = serde_json::to_value(opts).unwrap();
     assert_eq!(client["publicKey"]["allowCredentials"], json!([]));
     let id: String = sqlx::query_scalar(

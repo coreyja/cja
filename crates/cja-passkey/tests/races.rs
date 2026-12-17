@@ -1,4 +1,6 @@
 mod support;
+#[path = "support/zero_counter.rs"]
+mod zero_counter;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use cja_passkey::*;
 use serde_json::{Value, json};
@@ -89,6 +91,31 @@ fn counter(a: &PublicKeyCredential) -> u32 {
 }
 fn stored(key: &Value) -> u32 {
     key["cred"]["counter"].to_string().parse().unwrap()
+}
+
+#[sqlx::test(migrations = false)]
+async fn unchanged_zero_counter_records_login(pool: PgPool) {
+    let s = setup(&pool).await;
+    let keys = rp();
+    let mut d = zero_counter::device();
+    let (owner, id) = enrolled(&pool, &keys, s, &mut d).await;
+    let (before, last) = snapshot(&mut pool.begin().await.unwrap()).await;
+    assert!(last.is_none());
+    assert_eq!(stored(&before), 0);
+    assert_eq!(before["cred"]["backup_eligible"], true);
+    assert_eq!(before["cred"]["backup_state"], true);
+
+    let options = keys.start_login(&pool, s, false).await.unwrap();
+    let response = d.do_authentication(origin(), options).unwrap();
+    assert_eq!(counter(&response), 0);
+    let attempt = keys.consume_login(&pool, s, response).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let auth = attempt.verify(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!((auth.user_id, auth.passkey_id), (owner, id));
+    let (after, last) = snapshot(&mut pool.begin().await.unwrap()).await;
+    assert_eq!(after, before);
+    assert!(last.is_some());
 }
 
 #[sqlx::test(migrations = false)]

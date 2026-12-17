@@ -23,5 +23,7 @@ webauthn-rs = { version = "=0.5.5", features = ["danger-allow-state-serialisatio
 webauthn-rs-proto = "=0.5.5"
 
 [dev-dependencies]
+ring = "0.17"
+serde_cbor_2 = "0.13"
 tokio.workspace = true
 webauthn-authenticator-rs = { version = "=0.5.5", features = ["softpasskey"] }

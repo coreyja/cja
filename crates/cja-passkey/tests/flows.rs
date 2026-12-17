@@ -155,6 +155,26 @@ fn config() {
 }
 
 #[sqlx::test(migrations = false)]
+async fn browser_login_replaces_cli_login(pool: PgPool) {
+    let s = setup(&pool).await;
+    let keys = rp();
+    let mut d = device();
+    let (owner, id) = enrolled(&pool, &keys, s, &mut d).await;
+
+    keys.start_login(&pool, s, true).await.unwrap();
+    let browser = keys.start_login(&pool, s, false).await.unwrap();
+    let response = sign(&pool, browser, &mut d).await;
+    let attempt = keys.consume_login(&pool, s, response).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let auth = attempt.verify(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        (auth.user_id, auth.passkey_id, auth.is_cli_auth),
+        (owner, id, false)
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn binding(pool: PgPool) {
     let s = setup(&pool).await;
     let owner = Uuid::new_v4();
@@ -224,11 +244,14 @@ async fn slots(pool: PgPool) {
     ));
     let (owner, _) = enrolled(&pool, &keys, s, &mut d).await;
     let a = assertion(&pool, &keys, s, &mut d).await;
-    let opts = keys
-        .start_enrollment(&pool, s, owner, Enrollment::Add, "a", "A")
-        .await
-        .unwrap();
-    let r = device().do_registration(origin(), opts).unwrap();
+    let start_add = async || {
+        let opts = keys
+            .start_enrollment(&pool, s, owner, Enrollment::Add, "a", "A")
+            .await
+            .unwrap();
+        device().do_registration(origin(), opts).unwrap()
+    };
+    let r = start_add().await;
     assert!(matches!(
         keys.consume_login(&pool, s, a).await,
         Err(Error::Refused)
@@ -238,6 +261,14 @@ async fn slots(pool: PgPool) {
             .await,
         Err(Error::Refused)
     ));
+    let proof = keys
+        .finish_enrollment(&pool, s, owner, Enrollment::Add, r)
+        .await
+        .unwrap();
+    assert_eq!(proof.handle(), owner);
+
+    // A purpose mismatch consumes a matching slot, unlike a wrong kind or owner.
+    let r = start_add().await;
     assert!(matches!(
         keys.finish_enrollment(&pool, s, owner, Enrollment::Recovery, r.clone())
             .await,
