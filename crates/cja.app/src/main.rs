@@ -1,13 +1,9 @@
 use cja::{
-    color_eyre::{
-        self,
-        eyre::{Context as _, eyre},
-    },
+    color_eyre::{self, eyre::Context as _},
     server::{cookies::CookieKey, run_server_until},
     setup::TracingConfig,
     tasks::{ShutdownBudget, Supervisor},
 };
-use sqlx::{PgPool, postgres::PgPoolOptions};
 use tracing::{error, info};
 
 mod demo;
@@ -27,7 +23,8 @@ pub(crate) struct AppState {
 
 impl AppState {
     async fn from_env(heartbeat_schedule: cja::cron::Schedule) -> color_eyre::Result<Self> {
-        let db = setup_db_pool().await?;
+        let database_url = std::env::var("DATABASE_URL").wrap_err("DATABASE_URL must be set")?;
+        let db = cja_site::db::setup_db_pool(&database_url).await?;
         let cookie_key = CookieKey::from_env_or_generate()?;
 
         Ok(Self {
@@ -61,57 +58,6 @@ fn main() -> color_eyre::Result<()> {
         .enable_all()
         .build()?
         .block_on(async { run_application().await })
-}
-
-#[tracing::instrument(err)]
-pub async fn setup_db_pool() -> cja::Result<PgPool> {
-    const MIGRATION_LOCK_ID: i64 = 0xDB_DB_DB_DB_DB_DB_DB;
-
-    let database_url = std::env::var("DATABASE_URL").wrap_err("DATABASE_URL must be set")?;
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&database_url)
-        .await?;
-
-    // Advisory locks belong to a session: take and release this one on the
-    // same connection, while the migrators use other pool connections.
-    let mut lock_conn = pool.acquire().await?;
-    sqlx::query!("SELECT pg_advisory_lock($1)", MIGRATION_LOCK_ID)
-        .execute(&mut *lock_conn)
-        .await?;
-
-    migrate(&pool).await?;
-
-    let unlock_result = sqlx::query!("SELECT pg_advisory_unlock($1)", MIGRATION_LOCK_ID)
-        .fetch_one(&mut *lock_conn)
-        .await?
-        .pg_advisory_unlock;
-    drop(lock_conn);
-
-    match unlock_result {
-        Some(b) => {
-            if b {
-                tracing::info!("Migration lock unlocked");
-            } else {
-                tracing::info!("Failed to unlock migration lock");
-            }
-        }
-        None => return Err(eyre!("Failed to unlock migration lock")),
-    }
-
-    Ok(pool)
-}
-
-/// Runs cja's framework migrations, then this app's own. Both migrators share
-/// `_sqlx_migrations`, so each ignores versions it does not know.
-pub async fn migrate(pool: &PgPool) -> cja::Result<()> {
-    cja::db::run_migrations(pool).await?;
-
-    let mut migrations = sqlx::migrate!();
-    migrations.set_ignore_missing(true);
-    migrations.run(pool).await?;
-
-    Ok(())
 }
 
 async fn run_application() -> cja::Result<()> {

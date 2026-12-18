@@ -244,7 +244,7 @@ mod db_tests {
     #[tokio::test]
     async fn record_and_status_round_trip() {
         let (db, _guard) = create_test_database("cja_site_heartbeat_").await.unwrap();
-        crate::migrate(&db).await.unwrap();
+        cja_site::db::migrate(&db).await.unwrap();
 
         // Older than retention relative to the later beats: pruned by them.
         let stale = utc("2026-11-01T12:00:00Z");

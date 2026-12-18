@@ -39,7 +39,7 @@ fn settings() {
 }
 
 async fn setup(p: &PgPool) -> Router {
-    crate::migrate(p).await.unwrap();
+    cja_site::db::migrate(p).await.unwrap();
     crate::routes::router(AppState {
         db: p.clone(),
         demo: Demo::new(true, "3000").unwrap().into(),
