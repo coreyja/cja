@@ -70,16 +70,16 @@
 //!
 //! ### 2. Set Up the Database
 //!
-//! With the default `postgres` feature, set `DATABASE_URL` and run migrations on startup:
+//! With the default `postgres` feature, set `DATABASE_URL` and connect and migrate on startup:
 //!
 //! ```rust,ignore
-//! let pool = sqlx::postgres::PgPoolOptions::new()
-//!     .max_connections(5)
-//!     .connect(&std::env::var("DATABASE_URL")?)
-//!     .await?;
-//!
-//! // Run CJA's built-in migrations (jobs, crons, cron_pauses, sessions, dead_letter_jobs)
-//! cja::db::run_migrations(&pool).await?;
+//! // Applies CJA's built-in migrations (jobs, crons, cron_pauses, sessions,
+//! // dead_letter_jobs) and your app's own as one merged set, under a boot lock.
+//! let pool = cja::db::connect_and_migrate(
+//!     &std::env::var("DATABASE_URL")?,
+//!     &sqlx::migrate!(),
+//! )
+//! .await?;
 //! ```
 //!
 //! ### 3. Wire Up `main()`
