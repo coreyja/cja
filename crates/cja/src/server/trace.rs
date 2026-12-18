@@ -200,19 +200,116 @@ where
 #[derive(Debug, Clone, Copy)]
 pub struct Tracer;
 
+/// The value written in place of a credential query parameter's value in
+/// `server.request` span fields. Lowercase, unlike `PostHog`'s export-time
+/// `[REDACTED]`, so a reader can tell source masking from export masking.
+const REDACTED_QUERY_VALUE: &str = "[redacted]";
+
+/// Query parameter names whose values are masked at the source in
+/// `server.request` spans, before any subscriber or exporter sees them.
+/// OAuth authorization codes, login state, every flavor of token and the
+/// client secret cover cja-passport callbacks and any future OAuth or
+/// magic-link route. A fixed list in cja, not per-app config: whole names
+/// only, matched after one percent-decode pass ignoring ASCII case, so
+/// `postcode` and `token_count` are not credentials.
+const CREDENTIAL_QUERY_KEYS: [&str; 7] = [
+    "code",
+    "state",
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "client_secret",
+];
+
+/// Whether `key` names a credential query parameter: one percent-decode
+/// pass, then a whole-name ASCII-case-insensitive comparison against
+/// [`CREDENTIAL_QUERY_KEYS`]. A key that does not decode to UTF-8 cannot
+/// equal an ASCII name, so it (and its value) pass through unchanged. No
+/// listed name contains a space, so a literal `+` in a key never matches.
+fn is_credential_query_key(key: &str) -> bool {
+    match percent_encoding::percent_decode_str(key).decode_utf8() {
+        Ok(decoded) => CREDENTIAL_QUERY_KEYS
+            .iter()
+            .any(|name| decoded.eq_ignore_ascii_case(name)),
+        Err(_) => false,
+    }
+}
+
+/// Replace the values of credential query parameters in `query` with
+/// `[redacted]`, keeping the parameter names so spans stay debuggable.
+/// Returns `None` when nothing matches, so callers keep the original.
+///
+/// Splits on literal `&` and then once on the first literal `=` of each
+/// segment; bare names (no `=`) are left alone. Values are never decoded
+/// — the whole value, `=` signs included, is replaced — so malformed
+/// escapes in a sensitive value cannot bypass masking. Raw key spellings
+/// and unchanged ranges are copied verbatim, so the result differs from
+/// the original only in masked values.
+fn redact_request_query(query: &str) -> Option<String> {
+    let mut masked: Option<String> = None;
+    // End of the original-query range already written to `masked`.
+    let mut copied = 0;
+    // Start of the segment being scanned.
+    let mut start = 0;
+
+    while start <= query.len() {
+        let segment_end = query[start..]
+            .find('&')
+            .map_or(query.len(), |ampersand| start + ampersand);
+        if let Some((key, _)) = query[start..segment_end].split_once('=')
+            && is_credential_query_key(key)
+        {
+            let value_start = start + key.len() + 1;
+            let out = masked.get_or_insert_with(|| String::with_capacity(query.len()));
+            // The key, its `=`, and everything since the last masked
+            // value, verbatim; then the marker in place of the value.
+            out.push_str(&query[copied..value_start]);
+            out.push_str(REDACTED_QUERY_VALUE);
+            copied = segment_end;
+        }
+        start = segment_end + 1;
+    }
+
+    let mut out = masked?;
+    out.push_str(&query[copied..]);
+    Some(out)
+}
+
 impl<Body> MakeSpan<Body> for Tracer {
     fn make_span(&mut self, request: &http::Request<Body>) -> tracing::Span {
         let route = http_route(request);
         let span_name = format!("{} {}", request.method(), route);
+
+        // Credential query values are masked here, at the source, before
+        // any subscriber sees the span: Eyes and other consumers receive
+        // the fields as recorded, with only PostHog's export-time policy
+        // layered on top. `http::Uri`'s Display writes the query last,
+        // verbatim, so cutting exactly the original query's byte length
+        // from the end of the displayed URI preserves scheme, authority,
+        // port, path and the `?` — even when a credential value itself
+        // contains another `?`.
+        let original_query = request.uri().query();
+        let masked_query = original_query.and_then(redact_request_query);
+        let masked_uri = masked_query.as_ref().map(|query| {
+            let mut uri = request.uri().to_string();
+            uri.truncate(uri.len() - original_query.expect("a mask implies a query").len());
+            uri.push_str(query);
+            uri
+        });
+        let uri_display: &dyn fmt::Display = match &masked_uri {
+            Some(displayed) => displayed,
+            None => request.uri(),
+        };
 
         tracing::span!(
             Level::INFO,
             "server.request",
             otel.name = span_name,
             kind = "server",
-            uri = %request.uri(),
+            uri = %uri_display,
             url.path = %request.uri().path(),
-            url.query = request.uri().query(),
+            url.query = masked_query.as_deref().or(original_query),
             url.scheme = request.uri().scheme_str(),
             server.address = request.uri().host(),
             server.port = request.uri().port_u16(),
