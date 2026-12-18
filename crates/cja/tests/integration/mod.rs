@@ -2,6 +2,8 @@
 mod cron_resilience;
 #[cfg(feature = "cron")]
 mod cron_shutdown;
+#[cfg(feature = "postgres")]
+mod db;
 #[cfg(feature = "jobs")]
 mod job_telemetry;
 #[cfg(feature = "jobs")]

@@ -1,36 +1,329 @@
 //! Database utilities and migration management.
 //!
 //! CJA ships with migrations for its core tables (`jobs`, `dead_letter_jobs`,
-//! `crons`, `cron_pauses`, `sessions`). Use [`run_migrations`] to apply them
-//! on startup.
-//!
-//! # Migration Locations
-//!
-//! `crates/cja/migrations/` is the only source of truth; [`run_migrations`]
-//! embeds it via `sqlx::migrate!("./migrations")`. The `migrations/` dir at
-//! the workspace root and `crates/cja.app/migrations/` are partial,
-//! best-effort convenience copies — do not rely on them being complete.
-//! CLI-generated apps carry no copies: they call [`run_migrations`] at boot.
-//!
-//! # Advisory Locking
-//!
-//! `SQLx` handles advisory locking internally during migrations. Do **not** wrap
-//! [`run_migrations`] with custom `pg_advisory_lock`/`pg_advisory_unlock` calls —
-//! this is redundant and potentially harmful with connection poolers like `PgBouncer`.
-//!
-//! # App migrations
-//!
-//! Apps with their own migrations share the `_sqlx_migrations` table with cja.
-//! Run both migrators at boot, each with `set_ignore_missing(true)` so neither
-//! rejects the other's rows. Checksums are still verified for versions both
-//! know, so an edited copy of a cja migration still fails.
+//! `crons`, `cron_pauses`, `sessions`). Apps with their own migrations use
+//! [`connect_and_migrate`] (or [`migrate_all`] when they already own a pool);
+//! framework-only apps can use [`run_migrations`]. See `docs/migrations.md` in
+//! the repository for the adoption and rewrite guide.
 //!
 //! ```rust,ignore
-//! cja::db::run_migrations(&pool).await?;
-//! let mut app = sqlx::migrate!();
-//! app.set_ignore_missing(true);
-//! app.run(&pool).await?;
+//! let pool = cja::db::connect_and_migrate(&database_url, &sqlx::migrate!()).await?;
 //! ```
+//!
+//! # The merged migrator
+//!
+//! `crates/cja/migrations/` is the only source of truth. [`combined_migrator`]
+//! merges cja's embedded set with the app's into ONE `Migrator` with one
+//! deterministic version ordering:
+//!
+//! - Entries are grouped by version. Each side may contribute at most one
+//!   forward migration (`Simple` / `ReversibleUp`) and at most one down
+//!   migration (`ReversibleDown`) per version; two from one side is an error.
+//! - A forward (or down) migration present on both sides must have an equal
+//!   checksum — identical vendored copies are deduplicated (cja's entry wins);
+//!   differing copies are rejected before any database contact.
+//! - A down migration without a forward at the same version is rejected.
+//! - `ignore_missing` is on, so unrelated rows in `_sqlx_migrations` (sibling
+//!   crates such as `cja-passport`) are tolerated.
+//! - The app migrator must use the default `_sqlx_migrations` table and no
+//!   `create_schemas`.
+//!
+//! Because `ignore_missing` is on, `sqlx` would only notice a checksum drift in
+//! an *applied* row after applying earlier pending migrations.
+//! [`migrate_all`] therefore validates applied checksums first, so drift is
+//! refused before any pending DDL runs.
+//!
+//! # The boot lock
+//!
+//! [`migrate_all`] takes the session advisory lock [`MIGRATION_LOCK_ID`] on one
+//! pinned connection, runs the merged migrator on that SAME connection, then
+//! unlocks and closes it explicitly. It polls `pg_try_advisory_lock` instead of
+//! parking in the blocking `pg_advisory_lock`: a parked session holds an open
+//! snapshot that a concurrent `CREATE INDEX CONCURRENTLY` (in a
+//! `-- no-transaction` migration) waits on, which hangs or deadlocks both
+//! boots. If you hand-roll this, pin one connection, never unlock through the
+//! pool, poll rather than park, and always close the connection before
+//! returning.
+//!
+//! Session advisory locks do not work through transaction-mode poolers
+//! (`PgBouncer`, Neon pooled endpoints): point [`connect_and_migrate`] at a
+//! direct endpoint.
+//!
+//! # Tests
+//!
+//! `#[sqlx::test]` only sees the combined set through a `&'static Migrator`; see
+//! [`combined_migrator!`] and the `cja::testing` module docs.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use color_eyre::eyre::{WrapErr as _, bail, eyre};
+use sqlx::migrate::{Migration, Migrator};
+
+/// The ecosystem boot-migration advisory lock id. It matches the value cja.app,
+/// arena and hookstream already use, so mixed-version fleets sharing one
+/// database serialize (advisory locks are database-scoped). `cookies` and
+/// `bookworm` predate it — see `docs/migrations.md`.
+pub const MIGRATION_LOCK_ID: i64 = 0xDB_DB_DB_DB_DB_DB_DB;
+
+const MIGRATION_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+type Pair = (Option<Migration>, Option<Migration>);
+
+fn describe(m: &Migration) -> String {
+    format!("{} ({:?})", m.description, m.migration_type)
+}
+
+/// Merge cja's embedded migrations with `app`'s into one migrator.
+///
+/// Pure and synchronous: conflicts are rejected before any database contact.
+/// See the module docs for the merge contract.
+///
+/// # Errors
+///
+/// Returns an error for a non-default tracking table, `create_schemas`, two
+/// forward (or two down) migrations from one side at one version, differing
+/// copies of the same version, or a down migration with no forward.
+pub fn combined_migrator(app: &Migrator) -> crate::Result<Migrator> {
+    if app.table_name != "_sqlx_migrations" {
+        bail!(
+            "app migrator uses tracking table {:?}; cja requires `_sqlx_migrations`",
+            app.table_name
+        );
+    }
+    if !app.create_schemas.is_empty() {
+        bail!("app migrator sets create_schemas, which cja's combined migrator does not support");
+    }
+
+    let cja_set = sqlx::migrate!("./migrations");
+    let mut forward: BTreeMap<i64, Pair> = BTreeMap::new();
+    let mut down: BTreeMap<i64, Pair> = BTreeMap::new();
+
+    for (is_app, set) in [(false, &cja_set), (true, app)] {
+        for m in set.iter() {
+            let map = if m.migration_type.is_down_migration() {
+                &mut down
+            } else {
+                &mut forward
+            };
+            let entry = map.entry(m.version).or_default();
+            let slot = if is_app { &mut entry.1 } else { &mut entry.0 };
+            if let Some(existing) = slot {
+                bail!(
+                    "two {} migrations at version {} from the {} migration set: {} and {}",
+                    if m.migration_type.is_down_migration() {
+                        "down"
+                    } else {
+                        "forward"
+                    },
+                    m.version,
+                    if is_app { "app" } else { "cja" },
+                    describe(existing),
+                    describe(m),
+                );
+            }
+            *slot = Some(m.clone());
+        }
+    }
+
+    let mut merged = Vec::new();
+    let mut forward_versions = Vec::new();
+    for (version, (c, a)) in forward {
+        forward_versions.push(version);
+        merged.push(pick(version, c, a)?);
+    }
+    for (version, (c, a)) in down {
+        if !forward_versions.contains(&version) {
+            bail!(
+                "unpaired down migration at version {version}: no forward migration at that version"
+            );
+        }
+        merged.push(pick(version, c, a)?);
+    }
+
+    let mut migrator = Migrator::with_migrations(merged);
+    migrator.set_ignore_missing(true);
+    Ok(migrator)
+}
+
+fn pick(version: i64, cja: Option<Migration>, app: Option<Migration>) -> crate::Result<Migration> {
+    match (cja, app) {
+        (Some(c), Some(a)) => {
+            if c.checksum != a.checksum {
+                bail!(
+                    "migration version {version} conflicts: cja has {} but the app has {} with different SQL",
+                    describe(&c),
+                    describe(&a),
+                );
+            }
+            Ok(c)
+        }
+        (Some(m), None) | (None, Some(m)) => Ok(m),
+        (None, None) => Err(eyre!("empty migration slot at version {version}")),
+    }
+}
+
+/// Declare a `pub static MIGRATOR` merging the invoking crate's
+/// `sqlx::migrate!()` with cja's, for `#[sqlx::test(migrator = "crate::MIGRATOR")]`.
+///
+/// `combined_migrator!(NAME)` picks another static name. Reserved for tests:
+/// boot paths pass the raw `sqlx::migrate!()` to [`connect_and_migrate`] /
+/// [`migrate_all`] so conflicts surface as `Err` rather than a panic in a
+/// static. The macro must live in a lib target.
+#[macro_export]
+macro_rules! combined_migrator {
+    ($name:ident) => {
+        /// Combined cja + app migrations for `#[sqlx::test(migrator = …)]`.
+        pub static $name: ::std::sync::LazyLock<::sqlx::migrate::Migrator> =
+            ::std::sync::LazyLock::new(|| {
+                $crate::db::combined_migrator(&::sqlx::migrate!())
+                    .expect("cja::combined_migrator!: app migrations conflict with cja's")
+            });
+    };
+    () => {
+        $crate::combined_migrator!(MIGRATOR);
+    };
+}
+
+/// Apply cja's migrations and `app_migrator`'s as one merged set, under the
+/// boot advisory lock. See the module docs.
+///
+/// Pass the RAW app migrator (`&sqlx::migrate!()`), not a combined one.
+///
+/// # Errors
+///
+/// Fails on merge conflicts, applied-checksum drift, a migration error, or a
+/// failure to release the lock or close the migration connection. The lock is
+/// released and the connection closed on every path.
+pub async fn migrate_all(db_pool: &sqlx::PgPool, app_migrator: &Migrator) -> crate::Result<()> {
+    let migrator = combined_migrator(app_migrator)?;
+
+    let mut conn = db_pool.acquire().await?;
+    conn.close_on_drop();
+
+    let mut polls = 0_u32;
+    loop {
+        let acquired: Option<bool> = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(MIGRATION_LOCK_ID)
+            .fetch_one(&mut *conn)
+            .await?;
+        if acquired == Some(true) {
+            break;
+        }
+        polls += 1;
+        tracing::debug!(lock_id = MIGRATION_LOCK_ID, "migration lock held elsewhere");
+        tokio::time::sleep(MIGRATION_LOCK_POLL_INTERVAL).await;
+    }
+    if polls > 0 {
+        tracing::info!(polls, "waited for another instance's migration lock");
+    }
+
+    let migration_result: crate::Result<()> = async {
+        preflight_applied_checksums(&mut conn, &migrator).await?;
+        log_pending(&mut conn, &migrator).await;
+        run_merged(&mut conn, &migrator).await?;
+        Ok(())
+    }
+    .await;
+
+    let unlock_result: crate::Result<()> = async {
+        let unlocked: Option<bool> = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+            .bind(MIGRATION_LOCK_ID)
+            .fetch_one(&mut *conn)
+            .await?;
+        if unlocked != Some(true) {
+            return Err(eyre!(
+                "pg_advisory_unlock did not release the boot migration lock"
+            ));
+        }
+        Ok(())
+    }
+    .await;
+
+    let close_result = conn.close().await;
+
+    migration_result.wrap_err("combined cja+app migration run failed")?;
+    unlock_result.wrap_err("failed to release the boot migration advisory lock")?;
+    close_result.wrap_err("failed to close the migration connection")?;
+    tracing::info!("Migration lock unlocked");
+    Ok(())
+}
+
+/// Connect a pool (max 5 connections) and run [`migrate_all`] on it.
+///
+/// # Errors
+///
+/// Fails if the connection cannot be made or [`migrate_all`] fails.
+pub async fn connect_and_migrate(
+    database_url: &str,
+    app_migrator: &Migrator,
+) -> crate::Result<sqlx::PgPool> {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect(database_url)
+        .await
+        .wrap_err("failed to connect to the database")?;
+    migrate_all(&pool, app_migrator).await?;
+    Ok(pool)
+}
+
+/// Runs the merged migrator on the held connection. Uses sqlx's doc-hidden
+/// `run_direct` (what `run` calls after acquiring) because `Migrator::run`'s
+/// `Acquire` bound trips the "not general enough" HRTB error and makes
+/// `migrate_all`'s future non-`Send`, so callers could not spawn it. Re-verify
+/// on sqlx bumps.
+async fn run_merged(
+    conn: &mut sqlx::PgConnection,
+    migrator: &Migrator,
+) -> Result<(), sqlx::migrate::MigrateError> {
+    migrator.run_direct(None, conn, false).await
+}
+
+/// Compare every applied row whose version is a known forward version against
+/// the merged set, so drift is refused before any pending DDL runs.
+async fn preflight_applied_checksums(
+    conn: &mut sqlx::PgConnection,
+    migrator: &Migrator,
+) -> crate::Result<()> {
+    let applied =
+        match sqlx::query_as::<_, (i64, Vec<u8>)>("SELECT version, checksum FROM _sqlx_migrations")
+            .fetch_all(&mut *conn)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+    for (version, checksum) in applied {
+        let known = migrator
+            .iter()
+            .find(|m| m.version == version && !m.migration_type.is_down_migration());
+        if let Some(m) = known
+            && m.checksum.as_ref() != checksum.as_slice()
+        {
+            bail!(
+                "applied migration {version} ({}) has a different checksum than the merged set; \
+                 refusing to run any pending migrations (see docs/migrations.md)",
+                m.description
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort info log of what is about to run.
+async fn log_pending(conn: &mut sqlx::PgConnection, migrator: &Migrator) {
+    let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations")
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap_or_default();
+    for m in migrator
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration() && !applied.contains(&m.version))
+    {
+        tracing::info!(version = m.version, description = %m.description, "applying migration");
+    }
+}
 
 /// Run CJA's built-in database migrations.
 ///
@@ -56,4 +349,171 @@ pub async fn run_migrations(db_pool: &sqlx::PgPool) -> crate::Result<()> {
     migrator.set_ignore_missing(true);
     migrator.run(db_pool).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::LazyLock;
+
+    use sqlx::SqlSafeStr as _;
+    use sqlx::migrate::{Migration, MigrationType, Migrator};
+
+    use super::combined_migrator;
+
+    const ADD_JOBS: i64 = 20_231_210_151_519;
+    const ADD_CRONS: i64 = 20_240_228_040_146;
+
+    fn mig(version: i64, kind: MigrationType, sql: &'static str) -> Migration {
+        Migration::new(version, "AppCopy".into(), kind, sql.into_sql_str(), false)
+    }
+
+    fn forwards(m: &Migrator, version: i64) -> Vec<&Migration> {
+        m.iter()
+            .filter(|x| x.version == version && !x.migration_type.is_down_migration())
+            .collect()
+    }
+
+    #[test]
+    fn identical_copies_are_deduped() {
+        let cja = sqlx::migrate!("./migrations");
+        let merged = combined_migrator(&sqlx::migrate!("./migrations")).unwrap();
+        assert_eq!(merged.iter().count(), cja.iter().count());
+        assert_eq!(merged.iter().count(), 12);
+        let fwd: Vec<i64> = merged
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+            .map(|m| m.version)
+            .collect();
+        assert_eq!(fwd.len(), 9);
+        assert!(fwd.windows(2).all(|w| w[0] < w[1]));
+        assert!(merged.ignore_missing);
+    }
+
+    #[test]
+    fn edited_copy_is_rejected() {
+        let app = Migrator::with_migrations(vec![mig(
+            ADD_JOBS,
+            MigrationType::Simple,
+            "CREATE TABLE not_jobs (id INT);",
+        )]);
+        let err = combined_migrator(&app).unwrap_err().to_string();
+        assert!(err.contains(&ADD_JOBS.to_string()), "{err}");
+    }
+
+    #[test]
+    fn simple_forward_over_cjas_reversible_up_dedupes_on_equal_sql() {
+        let app = Migrator::with_migrations(vec![mig(
+            ADD_CRONS,
+            MigrationType::Simple,
+            include_str!("../migrations/20240228040146_AddCrons.up.sql"),
+        )]);
+        let merged = combined_migrator(&app).unwrap();
+        let fwd = forwards(&merged, ADD_CRONS);
+        assert_eq!(fwd.len(), 1);
+        assert_eq!(fwd[0].migration_type, MigrationType::ReversibleUp);
+        assert_eq!(merged.iter().filter(|m| m.version == ADD_CRONS).count(), 2);
+    }
+
+    #[test]
+    fn simple_forward_over_cjas_reversible_up_conflicts_on_unequal_sql() {
+        let app = Migrator::with_migrations(vec![mig(
+            ADD_CRONS,
+            MigrationType::Simple,
+            "CREATE TABLE other (id INT);",
+        )]);
+        assert!(combined_migrator(&app).is_err());
+    }
+
+    #[test]
+    fn reversible_down_conflicts_and_dedupes_separately() {
+        let same = Migrator::with_migrations(vec![mig(
+            ADD_CRONS,
+            MigrationType::ReversibleDown,
+            include_str!("../migrations/20240228040146_AddCrons.down.sql"),
+        )]);
+        let merged = combined_migrator(&same).unwrap();
+        assert_eq!(merged.iter().filter(|m| m.version == ADD_CRONS).count(), 2);
+
+        let different = Migrator::with_migrations(vec![mig(
+            ADD_CRONS,
+            MigrationType::ReversibleDown,
+            "DROP TABLE nothing;",
+        )]);
+        assert!(combined_migrator(&different).is_err());
+    }
+
+    #[test]
+    fn unpaired_down_is_rejected() {
+        let app = Migrator::with_migrations(vec![mig(
+            20_990_101_000_000,
+            MigrationType::ReversibleDown,
+            "DROP TABLE x;",
+        )]);
+        let err = combined_migrator(&app).unwrap_err().to_string();
+        assert!(err.contains("unpaired"), "{err}");
+    }
+
+    #[test]
+    fn same_side_duplicate_forwards_are_rejected() {
+        let app = Migrator::with_migrations(vec![
+            mig(20_990_101_000_000, MigrationType::Simple, "SELECT 1;"),
+            mig(20_990_101_000_000, MigrationType::ReversibleUp, "SELECT 1;"),
+        ]);
+        assert!(combined_migrator(&app).is_err());
+    }
+
+    #[test]
+    fn app_versions_sort_into_one_ordering() {
+        let app = Migrator::with_migrations(vec![
+            mig(20_200_101_000_000, MigrationType::Simple, "SELECT 1;"),
+            mig(20_260_801_000_000, MigrationType::Simple, "SELECT 2;"),
+            mig(20_990_101_000_000, MigrationType::Simple, "SELECT 3;"),
+        ]);
+        let merged = combined_migrator(&app).unwrap();
+        let versions: Vec<i64> = merged.iter().map(|m| m.version).collect();
+        assert_eq!(versions.len(), 15);
+        assert!(versions.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(versions[0], 20_200_101_000_000);
+        assert_eq!(*versions.last().unwrap(), 20_990_101_000_000);
+        let between = versions
+            .iter()
+            .position(|v| *v == 20_260_801_000_000)
+            .unwrap();
+        assert!(between > 0 && between < versions.len() - 1);
+    }
+
+    #[test]
+    fn custom_tracking_table_is_rejected() {
+        let mut app = Migrator::with_migrations(vec![]);
+        app.dangerous_set_table_name("other");
+        assert!(combined_migrator(&app).is_err());
+    }
+
+    #[test]
+    fn create_schemas_is_rejected() {
+        let mut app = Migrator::with_migrations(vec![]);
+        app.create_schema("extra");
+        assert!(combined_migrator(&app).is_err());
+    }
+
+    static COMBINED: LazyLock<Migrator> = LazyLock::new(|| {
+        combined_migrator(&sqlx::migrate!("./tests/fixtures/app_migrations")).unwrap()
+    });
+
+    #[sqlx::test(migrator = "COMBINED")]
+    async fn sqlx_test_harness_accepts_the_combined_migrator(pool: sqlx::PgPool) {
+        for table in ["public.jobs", "public.scaffold_things"] {
+            let found: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+                .bind(table)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert!(found.is_some(), "{table} missing");
+        }
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 10);
+    }
 }

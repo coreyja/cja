@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use sqlx::{PgConnection, PgPool, postgres::PgPoolOptions};
 use tokio::task::JoinHandle;
 
-const MIGRATION_LOCK_ID: i64 = 0xDB_DB_DB_DB_DB_DB_DB;
+use cja::db::MIGRATION_LOCK_ID;
 /// Taken by the fixture's barrier migration (`pg_advisory_xact_lock`).
 const BARRIER_KEY: i64 = 9_182_736_455;
 
@@ -438,4 +438,21 @@ async fn retained_pool_failure_path_leaks_lock(pool: PgPool) {
         .unwrap();
     assert_eq!(probe, Some(false));
     other.close().await;
+}
+
+#[sqlx::test(migrator = "cja_site::MIGRATOR")]
+async fn combined_migrator_applies_cja_and_app_schema_under_sqlx_test(pool: PgPool) {
+    for table in ["jobs", "heartbeats", "demo_users"] {
+        let found: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+            .bind(format!("public.{table}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(found.is_some(), "{table} missing");
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 11);
 }

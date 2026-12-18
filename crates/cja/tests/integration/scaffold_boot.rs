@@ -33,10 +33,9 @@ async fn generated_boot_path_passes_worker_schema_check() {
         .unwrap();
 
     for _ in 0..2 {
-        cja::db::run_migrations(&pool).await.unwrap();
-        let mut app = sqlx::migrate!("./tests/fixtures/app_migrations");
-        app.set_ignore_missing(true);
-        app.run(&pool).await.unwrap();
+        cja::db::migrate_all(&pool, &sqlx::migrate!("./tests/fixtures/app_migrations"))
+            .await
+            .unwrap();
     }
 
     let exists: bool = sqlx::query_scalar(

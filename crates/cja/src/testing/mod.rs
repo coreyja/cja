@@ -1,3 +1,25 @@
+//! Test helpers.
+//!
+//! # `#[sqlx::test]` with cja's migrations
+//!
+//! `#[sqlx::test]` only sees `./migrations` by default, which is why apps used
+//! to vendor copies of cja's migrations. In your lib crate declare the merged
+//! cja + app migrator once:
+//!
+//! ```rust,ignore
+//! // src/lib.rs
+//! cja::combined_migrator!(); // emits `pub static MIGRATOR`
+//!
+//! #[sqlx::test(migrator = "crate::MIGRATOR")]
+//! async fn my_test(pool: sqlx::PgPool) { /* cja + app schema applied */ }
+//! ```
+//!
+//! The macro must live in a lib target (use `combined_migrator!(NAME)` if you
+//! already have a `MIGRATOR`). A bin-only app uses
+//! `#[sqlx::test(migrations = false)]` and calls `cja::db::migrate_all(&pool,
+//! &sqlx::migrate!())` in a test helper. Boot paths should pass the raw
+//! `sqlx::migrate!()` to `cja::db::connect_and_migrate` instead of the static.
+
 #[cfg(feature = "testing")]
 pub mod mock_oauth;
 #[cfg(feature = "postgres")]
