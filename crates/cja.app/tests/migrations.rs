@@ -1,7 +1,7 @@
 //! DEV-2389: exercise the REAL cja.app boot path (`cja_site::db`) against a
 //! real Postgres, with an independent observer connection.
 //!
-//! Evidence is observational (pg_locks / pg_stat_activity), never elapsed
+//! Evidence is observational (`pg_locks` / `pg_stat_activity`), never elapsed
 //! time. Every wait is bounded; hung boots are aborted and joined; scratch-only
 //! `statement_timeout` / `lock_timeout` ride the red test's URLs so a hung
 //! backend cannot outlive the test by more than two minutes.
@@ -39,8 +39,7 @@ async fn url_for(pool: &PgPool) -> String {
     };
     let prefix = before_query
         .rsplit_once('/')
-        .map(|(p, _)| p)
-        .unwrap_or("")
+        .map_or("", |(p, _)| p)
         .to_string();
     format!("{prefix}/{db}{query}")
 }
@@ -249,7 +248,7 @@ async fn concurrent_boot_scenario(
     for (name, r) in [("A", ra), ("B", rb)] {
         match r {
             Err(elapsed) => {
-                failures.push(format!("boot {name} did not finish in 30s: {elapsed:?}"))
+                failures.push(format!("boot {name} did not finish in 30s: {elapsed:?}"));
             }
             Ok(Err(join)) => failures.push(format!("boot {name} task failed: {join}")),
             Ok(Ok(Err(e))) => failures.push(format!("boot {name} errored: {e:#}")),
