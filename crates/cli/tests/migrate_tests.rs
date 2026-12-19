@@ -7,7 +7,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::time::Duration;
 
+use cja::db::MIGRATION_LOCK_ID;
 use cja::sqlx::{ConnectOptions as _, PgPool};
 use tempfile::TempDir;
 
@@ -40,7 +42,11 @@ fn stub(root: &Path, dir: &str, version: &str, migrations: &[(&str, &str)]) -> P
 /// A stub byte-identical to the real cja where it matters: its migrations and
 /// contract source, at the linked version.
 fn full_stub(root: &Path, dir: &str) -> PathBuf {
-    let path = stub(root, dir, cja::db::CJA_VERSION, &[]);
+    full_stub_at_version(root, dir, cja::db::CJA_VERSION)
+}
+
+fn full_stub_at_version(root: &Path, dir: &str, version: &str) -> PathBuf {
+    let path = stub(root, dir, version, &[]);
     for entry in fs::read_dir(cja_crate_dir().join("migrations")).unwrap() {
         let entry = entry.unwrap();
         fs::copy(
@@ -94,14 +100,14 @@ async fn scratch() -> (PgPool, cja::testing::test_db::TestDatabaseGuard, String)
     (pool, guard, url)
 }
 
+fn cli_command(dir: &Path, url: &str, args: &[&str]) -> assert_cmd::Command {
+    let mut command = assert_cmd::Command::cargo_bin("cja").unwrap();
+    command.current_dir(dir).env("DATABASE_URL", url).args(args);
+    command
+}
+
 fn cli(dir: &Path, url: &str, args: &[&str]) -> Output {
-    assert_cmd::Command::cargo_bin("cja")
-        .unwrap()
-        .current_dir(dir)
-        .env("DATABASE_URL", url)
-        .args(args)
-        .output()
-        .unwrap()
+    cli_command(dir, url, args).output().unwrap()
 }
 
 fn out(o: &Output) -> String {
@@ -114,6 +120,23 @@ fn err(o: &Output) -> String {
 
 fn all(o: &Output) -> String {
     format!("{}\n{}", out(o), err(o))
+}
+
+fn assert_contract(output: &Output, expected: &str) {
+    let text = out(output);
+    let verdicts: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("schema contract: "))
+        .map(|line| {
+            if line.starts_with("unverified: ") {
+                "unverified"
+            } else {
+                line
+            }
+        })
+        .collect();
+    assert_eq!(verdicts, [expected], "{text}");
+    assert!(!err(output).contains("schema contract:"), "{}", all(output));
 }
 
 async fn ledger(pool: &PgPool) -> Ledger {
@@ -268,8 +291,9 @@ async fn two_distinct_cja_revisions_are_ambiguous_until_a_member_is_selected() {
     assert!(text.contains("cja-stub-a"), "{text}");
     assert!(text.contains("cja-stub-b"), "{text}");
     assert!(text.contains("--manifest-path"), "{text}");
-    assert!(
-        ledger(&pool).await.is_empty(),
+    assert_eq!(
+        ledger(&pool).await,
+        Ledger::new(),
         "nothing may run when ambiguous"
     );
 
@@ -319,7 +343,7 @@ async fn run_matches_what_a_boot_produces() {
 
     let a = ledger(&via_cli).await;
     let b = ledger(&via_boot).await;
-    assert!(!a.is_empty());
+    assert_ne!(a, Ledger::new());
     assert_eq!(a, b);
     for table in [
         "jobs",
@@ -358,11 +382,7 @@ async fn run_completes_a_partially_migrated_old_style_database() {
 
     let status = cli(&app, &url, &["migrate", "status"]);
     assert_eq!(status.status.code(), Some(0), "{}", all(&status));
-    assert!(
-        out(&status).contains("schema contract: OK"),
-        "{}",
-        out(&status)
-    );
+    assert_contract(&status, "OK");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -377,8 +397,8 @@ async fn status_reports_pending_and_writes_nothing() {
     let text = out(&output);
     assert!(text.contains("applied: 0"), "{text}");
     assert!(text.contains("AddJobsTable"), "{text}");
-    assert!(text.contains("schema contract: FAILED"), "{text}");
-    assert!(ledger(&pool).await.is_empty());
+    assert_contract(&output, "FAILED");
+    assert_eq!(ledger(&pool).await, Ledger::new());
     assert!(!table_exists(&pool, "jobs").await);
     let ledger_table: Option<String> =
         cja::sqlx::query_scalar("SELECT to_regclass('public._sqlx_migrations')::text")
@@ -386,6 +406,72 @@ async fn status_reports_pending_and_writes_nothing() {
             .await
             .unwrap();
     assert!(ledger_table.is_none(), "status must not create the ledger");
+}
+
+// Include installed_on and execution_time as well as the fields shared across
+// independent boot and CLI runs. Even a rewrite of an existing row should show.
+async fn status_snapshot(pool: &PgPool) -> (Vec<String>, Vec<String>) {
+    let rows = cja::sqlx::query_scalar(
+        "SELECT to_jsonb(m)::text FROM _sqlx_migrations m ORDER BY version",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let columns = cja::sqlx::query_scalar(
+        "SELECT to_jsonb(c)::text FROM information_schema.columns c \
+         WHERE table_schema = 'public' ORDER BY table_name, ordinal_position",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    (rows, columns)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_is_read_only_while_another_session_holds_the_boot_lock() {
+    let (pool, _guard, url) = scratch().await;
+    let tmp = TempDir::new().unwrap();
+    let stub_dir = full_stub(tmp.path(), "cja-stub");
+    let app = single_app(tmp.path(), &stub_dir);
+    let run = cli(&app, &url, &["migrate", "run"]);
+    assert!(run.status.success(), "{}", all(&run));
+    write(
+        &app.join("migrations/20271108000001_AppPending.sql"),
+        "CREATE TABLE app_pending (id int);",
+    );
+    let before = status_snapshot(&pool).await;
+
+    let mut holder = pool.acquire().await.unwrap();
+    holder.close_on_drop();
+    let acquired: bool = cja::sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(MIGRATION_LOCK_ID)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    assert!(acquired);
+
+    // assert_cmd kills and waits for the child on timeout. Release the lock
+    // on the original session before inspecting even a failed command.
+    let result = cli_command(&app, &url, &["migrate", "status"])
+        .timeout(Duration::from_secs(15))
+        .output();
+    let released: bool = cja::sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+        .bind(MIGRATION_LOCK_ID)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    holder.close().await.unwrap();
+    assert!(released);
+
+    let status = result.unwrap();
+    assert_eq!(status.status.code(), Some(0), "{}", all(&status));
+    assert_contract(&status, "OK");
+    assert!(
+        out(&status).contains("20271108000001 AppPending"),
+        "{}",
+        all(&status)
+    );
+    assert_eq!(status_snapshot(&pool).await, before);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -419,6 +505,7 @@ async fn checksum_drift_refuses_run_before_pending_ddl_and_status_reports_it() {
     let text = out(&status);
     assert!(text.contains("checksum drift: 1"), "{text}");
     assert!(text.contains("pending: 1"), "{text}");
+    assert_contract(&status, "OK");
     assert_eq!(ledger(&pool).await, before);
     assert!(!table_exists(&pool, "app_pending").await);
 }
@@ -442,6 +529,7 @@ async fn successful_sibling_rows_are_ignored_but_failed_rows_are_dirty() {
     assert!(run.status.success(), "{}", all(&run));
     let status = cli(&app, &url, &["migrate", "status"]);
     assert_eq!(status.status.code(), Some(0), "{}", all(&status));
+    assert_contract(&status, "OK");
     assert!(
         out(&status).contains("(sibling) rows ignored: 1"),
         "{}",
@@ -460,6 +548,7 @@ async fn successful_sibling_rows_are_ignored_but_failed_rows_are_dirty() {
 
     let status = cli(&app, &url, &["migrate", "status"]);
     assert_eq!(status.status.code(), Some(1), "{}", all(&status));
+    assert_contract(&status, "OK");
     assert!(out(&status).contains("99990101000000"), "{}", out(&status));
     assert!(
         out(&status).contains("dirty (failed) rows: 1"),
@@ -481,6 +570,7 @@ async fn status_reports_every_contract_problem_with_the_statement_name() {
     assert!(cli(&app, &url, &["migrate", "run"]).status.success());
     let healthy = cli(&app, &url, &["migrate", "status"]);
     assert_eq!(healthy.status.code(), Some(0), "{}", all(&healthy));
+    assert_contract(&healthy, "OK");
 
     cja::sqlx::query("ALTER TABLE jobs DROP COLUMN error_count")
         .execute(&pool)
@@ -493,9 +583,48 @@ async fn status_reports_every_contract_problem_with_the_statement_name() {
     let status = cli(&app, &url, &["migrate", "status"]);
     assert_eq!(status.status.code(), Some(1), "{}", all(&status));
     let text = out(&status);
-    assert!(text.contains("schema contract: FAILED"), "{text}");
+    assert_contract(&status, "FAILED");
     assert!(text.contains("jobs.claim"), "{text}");
     assert!(text.contains("sessions.prune"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_checks_identical_contract_bytes_across_versions_and_reports_missing_source() {
+    let (pool, _guard, url) = scratch().await;
+    let tmp = TempDir::new().unwrap();
+    let version = "9.9.1";
+    assert_ne!(version, cja::db::CJA_VERSION);
+    let stub_dir = full_stub_at_version(tmp.path(), "cja-stub", version);
+    let app = single_app(tmp.path(), &stub_dir);
+    let run = cli(&app, &url, &["migrate", "run"]);
+    assert!(run.status.success(), "{}", all(&run));
+    let applied = ledger(&pool).await.len();
+    assert!(applied > 0);
+    write(
+        &app.join("migrations/20271108000001_AppPending.sql"),
+        "CREATE TABLE app_pending (id int);",
+    );
+
+    let check_status = |code, verdict: &str| {
+        let status = cli(&app, &url, &["migrate", "status"]);
+        assert_eq!(status.status.code(), Some(code), "{}", all(&status));
+        assert_contract(&status, verdict);
+        let text = out(&status);
+        assert!(text.contains(&format!("version: {version} ")), "{text}");
+        let applied_line = format!("applied: {applied}");
+        assert!(
+            text.lines().any(|line| line.trim() == applied_line),
+            "{text}"
+        );
+        assert!(
+            text.lines().any(|line| line.trim() == "pending: 1"),
+            "{text}"
+        );
+        assert!(text.contains("20271108000001 AppPending"), "{text}");
+    };
+    check_status(0, "OK");
+    fs::remove_file(stub_dir.join("src/contract.rs")).unwrap();
+    check_status(1, "unverified");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -512,8 +641,7 @@ async fn a_different_or_missing_contract_source_is_unverified_not_ok() {
     let status = cli(&app, &url, &["migrate", "status"]);
     assert_eq!(status.status.code(), Some(1), "{}", all(&status));
     let text = out(&status);
-    assert!(text.contains("schema contract: unverified"), "{text}");
-    assert!(!text.contains("schema contract: OK"), "{text}");
+    assert_contract(&status, "unverified");
     assert!(text.contains("applied: 9"), "{text}");
 
     // Break the schema: an unverified identity must not fall back to the
@@ -523,21 +651,14 @@ async fn a_different_or_missing_contract_source_is_unverified_not_ok() {
         .await
         .unwrap();
     let status = cli(&app, &url, &["migrate", "status"]);
-    assert!(
-        out(&status).contains("schema contract: unverified"),
-        "{}",
-        out(&status)
-    );
+    assert_eq!(status.status.code(), Some(1), "{}", all(&status));
+    assert_contract(&status, "unverified");
     assert!(!out(&status).contains("FAILED"), "{}", out(&status));
 
     fs::remove_file(&contract).unwrap();
     let status = cli(&app, &url, &["migrate", "status"]);
     assert_eq!(status.status.code(), Some(1), "{}", all(&status));
-    assert!(
-        out(&status).contains("schema contract: unverified"),
-        "{}",
-        out(&status)
-    );
+    assert_contract(&status, "unverified");
 
     // `run` is unaffected by contract identity.
     let run = cli(&app, &url, &["migrate", "run"]);
@@ -571,8 +692,9 @@ async fn source_flag_selects_the_apps_migrations_and_bad_sources_fail_before_ddl
             assert!(err(&output).contains(bad), "{}", err(&output));
         }
     }
-    assert!(
-        ledger(&pool).await.is_empty(),
+    assert_eq!(
+        ledger(&pool).await,
+        Ledger::new(),
         "invalid sources must apply nothing"
     );
 
@@ -610,7 +732,7 @@ async fn missing_lockfile_is_a_readable_configuration_error() {
     let output = cli(&app, &url, &["migrate", "run"]);
     assert_eq!(output.status.code(), Some(2), "{}", all(&output));
     assert!(err(&output).contains("Cargo.lock"), "{}", err(&output));
-    assert!(ledger(&pool).await.is_empty());
+    assert_eq!(ledger(&pool).await, Ledger::new());
 
     let sync = cli(&app, &url, &["sync-migrations", "--dry-run"]);
     assert!(!sync.status.success());
@@ -671,6 +793,7 @@ async fn configured_directory_is_required_and_relative_to_the_selected_package()
     );
     let status = invoke("status");
     assert_eq!(status.status.code(), Some(1), "{}", all(&status));
+    assert_contract(&status, "FAILED");
     assert!(
         out(&status).contains("20271108000001 Configured"),
         "{}",
@@ -735,5 +858,5 @@ async fn sqlx_toml_ignored_chars_is_refused() {
     let output = cli(&app, &url, &["migrate", "run"]);
     assert_eq!(output.status.code(), Some(2), "{}", all(&output));
     assert!(err(&output).contains("ignored-chars"), "{}", err(&output));
-    assert!(ledger(&pool).await.is_empty());
+    assert_eq!(ledger(&pool).await, Ledger::new());
 }
