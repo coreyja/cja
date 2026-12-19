@@ -40,6 +40,26 @@
 //! This generates a `Jobs` struct that routes jobs by their `NAME` constant.
 //! Forgetting to register a job type means it won't be processed.
 //!
+//! # Zero-job registries
+//!
+//! An app with no jobs of its own can still need a [`JobRegistry`](registry::JobRegistry),
+//! for example a cron-only role calling a generic API such as manifest
+//! emission. Pass no job types to the macro; this replaces hand-writing an
+//! empty `JobRegistry` impl:
+//!
+//! ```rust,ignore
+//! cja::impl_job_registry!(MyAppState,);
+//! ```
+//!
+//! The registry has no job names, falls back to [`DEFAULT_MAX_RUNTIME`] and
+//! [`Concurrency::Unlimited`], and `run_job` always fails with
+//! [`UnknownJobType`]. A worker releases such a row uncharged and retries it
+//! on an age-scaled delay, dead-lettering it past 14 days.
+//!
+//! The cron worker takes a `CronRegistry`, not a `JobRegistry`. Use an empty
+//! `JobRegistry` only where a `JobRegistry` bound is required and there is
+//! nothing to dispatch; register real jobs for any work that gets enqueued.
+//!
 //! # Enqueuing Jobs
 //!
 //! ```rust,ignore

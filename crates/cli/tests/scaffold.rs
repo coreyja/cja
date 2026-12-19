@@ -43,15 +43,19 @@ fn generated_boot_logs_errors_before_flushing_telemetry() {
     let dir = assert_fs::TempDir::new().unwrap();
     let project = generate(dir.path(), &[]);
     let source = fs::read_to_string(project.join("src/main.rs")).unwrap();
-    let run = source.find("let result = run_tasks().await;").unwrap();
-    let log = source.find("application tasks failed").unwrap();
-    let flush = source
-        .find("let flush = telemetry_handle.shutdown().await;")
-        .unwrap();
-    let returns = source[flush..].find("result\n}").unwrap() + flush;
-    assert!(run < log && log < flush && flush < returns);
-    assert!(source.contains("_handle` only hides must_use"));
-    assert!(!source[run..flush].contains("supervisor.run().await"));
+    assert!(source.contains("cja::run("));
+    let (_, closure) = source
+        .split_once("|mut supervisor|")
+        .expect("boot goes through cja::run");
+    let spawn = closure.find("supervisor.spawn_server(").unwrap();
+    let run = closure.find("supervisor.run().await").unwrap();
+    assert!(spawn < run);
+    assert!(closure.contains("supervisor.spawn_jobs("));
+    assert!(closure.contains("supervisor.spawn_cron("));
+    assert!(!source.contains("is_feature_enabled"));
+    assert!(!source.contains("telemetry_handle"));
+    assert!(source.contains("cja::db::connect_and_migrate"));
+    assert!(!source.contains("set_ignore_missing"));
 }
 
 /// Rewrite the generated `cja = ...` and `cja-build = ...` dependencies to
