@@ -80,6 +80,49 @@ async fn stalled_error_body_reports_the_request_timeout() {
     assert!(matches!(error, Error::Timeout { .. }), "{error:?}");
 }
 
+/// An error body that fills the 64 KiB classification cap and then
+/// stalls must still classify by status, not wait out the deadline:
+/// the capped reader stops reading at the cap without polling again.
+/// (The neighbor `stalled_error_body_reports_the_request_timeout`
+/// pins a stall *before* the cap; this one pins a stall *after* it.)
+#[tokio::test]
+async fn capped_error_body_then_stall_classifies_by_status() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 4096];
+        let read = socket.read(&mut request).await.unwrap();
+        assert!(read > 0, "the client sent its request");
+        socket
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 100000\r\n\r\n")
+            .await
+            .unwrap();
+        // Fill the 64 KiB classification cap, then stall forever: the
+        // body is incomplete (Content-Length lies), but the reader must
+        // already have stopped at the cap.
+        let cap_fill = "e".repeat(64 * 1024);
+        socket.write_all(cap_fill.as_bytes()).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+
+    let started = std::time::Instant::now();
+    let url = url::Url::parse(&format!("http://{address}")).unwrap();
+    let llm = Llm::new(&config(url)).unwrap();
+    let error = llm.complete(models::DEFAULT, "ping").await.unwrap_err();
+    server.abort();
+    assert!(
+        matches!(error, Error::Upstream { status: 400, .. }),
+        "a cap-filling error body classifies by status even when the body then stalls: {error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the reader must stop at the cap, not wait out the 5s deadline"
+    );
+}
+
 /// The gateway's final SSE usage chunk must make the per-call completion
 /// event carry the reported token counts, as required for event-only sinks.
 #[tokio::test]

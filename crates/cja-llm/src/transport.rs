@@ -32,6 +32,11 @@ pub(crate) const CONNECT_MARKER: &str = "cja-llm transport connect:";
 /// classifier depends on this exact string.
 pub(crate) const TIMEOUT_MARKER: &str = "cja-llm transport timeout:";
 
+/// Marker prefix on [`TransportError::BodyLimit`]. Like the other markers,
+/// the classifier in `error.rs` matches this substring in rig's relayed
+/// error text; keep it stable.
+pub(crate) const BODY_LIMIT_MARKER: &str = "cja-llm transport body-limit:";
+
 /// Key-shaped headers that never leave the process. The middleware
 /// ([`GatewayHeaders`]) removes rig's placeholder `authorization`; this list
 /// is the transport-side backstop on every rebuild of the request.
@@ -72,6 +77,17 @@ pub(crate) enum TransportError {
         "cja-llm transport timeout: request exceeded its deadline after the request was sent ({0:?} budget; the gateway may still bill the attempt)"
     )]
     Timeout(Duration),
+    /// A 2xx reply's body exceeded the success-body cap while being read.
+    /// The call completed upstream (and may be billed); the reader stopped
+    /// at cap + 1 bytes, never draining the remainder. Terminal.
+    #[error(
+        "cja-llm transport body-limit: the reply body exceeded the {cap}-byte success-body cap; the attempt is not retried"
+    )]
+    BodyLimit {
+        /// The configured cap in bytes — the only value in the message,
+        /// never body content.
+        cap: usize,
+    },
 }
 
 /// rig middleware applied at the transport boundary: strip rig's placeholder
@@ -119,6 +135,7 @@ struct Inner {
     connect_timeout: Duration,
     request_timeout: Duration,
     stream_idle_timeout: Duration,
+    max_success_body: usize,
     retries: RetryPolicy,
     user_agent: http::HeaderValue,
 }
@@ -167,6 +184,7 @@ impl GatewayHttp {
                 connect_timeout: config.connect_timeout,
                 request_timeout: config.request_timeout,
                 stream_idle_timeout: config.stream_idle_timeout,
+                max_success_body: config.max_success_body,
                 retries: config.retries.clone(),
                 user_agent: http::HeaderValue::from_str(&format!(
                     "cja-llm/{}",

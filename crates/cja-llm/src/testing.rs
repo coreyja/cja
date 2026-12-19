@@ -573,6 +573,54 @@ mod tests {
         );
     }
 
+    /// A 2xx body of exactly the cap round-trips: with the read limit at
+    /// cap + 1, a cap-sized body ends cleanly inside the limit, so the
+    /// inclusive boundary succeeds.
+    #[tokio::test]
+    async fn a_body_exactly_at_the_cap_round_trips() {
+        const CAP: usize = 256;
+        let fake = FakeGateway::start().await;
+        fake.status(200, &"q".repeat(CAP));
+        let config = test_config(fake.url()).max_success_body(CAP);
+        let http = GatewayHttp::new(&config).unwrap();
+
+        let request = http::Request::post("/v1/chat/completions")
+            .body(Bytes::from_static(b"{}"))
+            .unwrap();
+        let response = http.send::<_, Bytes>(request).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.into_body().await.unwrap();
+        assert_eq!(body.len(), CAP);
+        assert_eq!(fake.requests().len(), 1);
+    }
+
+    /// A 2xx body one byte over the cap fails with the body-limit marker:
+    /// the buffer reaches cap + 1 and the loop exits without another poll,
+    /// so the byte count alone is the over-cap proof. The error message
+    /// carries no body bytes (the filler `q` appears nowhere in it).
+    #[tokio::test]
+    async fn a_body_one_byte_over_the_cap_fails_with_the_marker() {
+        const CAP: usize = 256;
+        let fake = FakeGateway::start().await;
+        fake.status(200, &"q".repeat(CAP + 1));
+        let config = test_config(fake.url()).max_success_body(CAP);
+        let http = GatewayHttp::new(&config).unwrap();
+
+        let request = http::Request::post("/v1/chat/completions")
+            .body(Bytes::from_static(b"{}"))
+            .unwrap();
+        let Err(error) = http.send::<_, Bytes>(request).await else {
+            panic!("a body one byte over the cap must fail");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("cja-llm transport body-limit:"),
+            "{message}"
+        );
+        assert!(!message.contains('q'), "no body bytes in the error: {message}");
+        assert_eq!(fake.requests().len(), 1, "over-cap is terminal");
+    }
+
     /// The fake serves every scripted kind, and unscripted requests panic
     /// loudly rather than hanging.
     #[tokio::test]
