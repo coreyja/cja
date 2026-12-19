@@ -714,9 +714,7 @@ impl<AppState: AS, R: JobRegistry<AppState>> Worker<AppState, R> {
                                 tracing::warn!(job_id = %job.job_id, "Synthetic heartbeat failure");
                                 continue;
                             }
-                            let update = sqlx::query(
-                                "UPDATE jobs SET locked_at = NOW() WHERE job_id = $1 AND locked_by = $2"
-                            )
+                            let update = sqlx::query(crate::contract::JOBS_HEARTBEAT)
                             .bind(job.job_id)
                             .bind(&self.owner_token)
                             .execute(self.state.db());
@@ -744,14 +742,11 @@ impl<AppState: AS, R: JobRegistry<AppState>> Worker<AppState, R> {
             // Ordered before the max-retries check so a cooperative shutdown
             // or an unknown-name release never escalates toward dead-letter.
             if error.downcast_ref::<JobYield>().is_some() {
-                let result = sqlx::query(
-                    "UPDATE jobs SET locked_by = NULL, locked_at = NULL
-                     WHERE job_id = $1 AND locked_by = $2",
-                )
-                .bind(job.job_id)
-                .bind(&self.owner_token)
-                .execute(self.state.db())
-                .await?;
+                let result = sqlx::query(crate::contract::JOBS_YIELD_RELEASE)
+                    .bind(job.job_id)
+                    .bind(&self.owner_token)
+                    .execute(self.state.db())
+                    .await?;
                 if result.rows_affected() != 1 {
                     tracing::warn!(job_id = %job.job_id, "Job yield release lost ownership");
                     return Ok(RunJobOutcome::LeaseLost(job.job_id));
@@ -765,23 +760,15 @@ impl<AppState: AS, R: JobRegistry<AppState>> Worker<AppState, R> {
                 // UPDATE as the release: 30s while the row is under
                 // UNKNOWN_JOB_SLOW_AFTER old, hourly after that, and no match
                 // (dead-letter below) past UNKNOWN_JOB_MAX_AGE.
-                let result = sqlx::query(
-                    "UPDATE jobs SET locked_by = NULL, locked_at = NULL,
-                     run_at = NOW() + CASE
-                       WHEN created_at > NOW() - $4::double precision * interval '1 second'
-                       THEN $3::double precision * interval '1 second'
-                       ELSE $5::double precision * interval '1 second' END
-                     WHERE job_id = $1 AND locked_by = $2
-                       AND created_at > NOW() - $6::double precision * interval '1 second'",
-                )
-                .bind(job.job_id)
-                .bind(&self.owner_token)
-                .bind(UNKNOWN_JOB_RELEASE_DELAY.as_secs_f64())
-                .bind(UNKNOWN_JOB_SLOW_AFTER.as_secs_f64())
-                .bind(UNKNOWN_JOB_SLOW_RELEASE_DELAY.as_secs_f64())
-                .bind(UNKNOWN_JOB_MAX_AGE.as_secs_f64())
-                .execute(self.state.db())
-                .await?;
+                let result = sqlx::query(crate::contract::JOBS_UNKNOWN_RELEASE)
+                    .bind(job.job_id)
+                    .bind(&self.owner_token)
+                    .bind(UNKNOWN_JOB_RELEASE_DELAY.as_secs_f64())
+                    .bind(UNKNOWN_JOB_SLOW_AFTER.as_secs_f64())
+                    .bind(UNKNOWN_JOB_SLOW_RELEASE_DELAY.as_secs_f64())
+                    .bind(UNKNOWN_JOB_MAX_AGE.as_secs_f64())
+                    .execute(self.state.db())
+                    .await?;
                 if result.rows_affected() != 1 {
                     // Zero rows: ownership was lost, or the row is past
                     // UNKNOWN_JOB_MAX_AGE. dead_letter_owned re-checks
@@ -831,18 +818,12 @@ impl<AppState: AS, R: JobRegistry<AppState>> Worker<AppState, R> {
                 tracing::error!(job_id = %job.job_id, job.name = %job.name, job.context = %job.context, error_count = count, error = %error_message,
                     "Job permanently failed - moved to dead letter queue");
             } else {
-                let result = sqlx::query(
-                    "UPDATE jobs SET locked_by = NULL, locked_at = NULL,
-                     error_count = error_count + 1, last_error_message = $3,
-                     last_failed_at = NOW(),
-                     run_at = NOW() + POWER(2, error_count + 1) * interval '1 second'
-                     WHERE job_id = $1 AND locked_by = $2 AND error_count < 2147483647",
-                )
-                .bind(job.job_id)
-                .bind(&self.owner_token)
-                .bind(&error_message)
-                .execute(self.state.db())
-                .await?;
+                let result = sqlx::query(crate::contract::JOBS_RETRY_FINALIZE)
+                    .bind(job.job_id)
+                    .bind(&self.owner_token)
+                    .bind(&error_message)
+                    .execute(self.state.db())
+                    .await?;
                 if result.rows_affected() != 1 {
                     tracing::warn!(job_id = %job.job_id, "Job failure finalization lost ownership");
                     return Ok(RunJobOutcome::LeaseLost(job.job_id));
@@ -855,7 +836,7 @@ impl<AppState: AS, R: JobRegistry<AppState>> Worker<AppState, R> {
             )))));
         }
 
-        let result = sqlx::query("DELETE FROM jobs WHERE job_id = $1 AND locked_by = $2")
+        let result = sqlx::query(crate::contract::JOBS_COMPLETION_DELETE)
             .bind(job.job_id)
             .bind(&self.owner_token)
             .execute(self.state.db())
@@ -874,33 +855,27 @@ impl<AppState: AS, R: JobRegistry<AppState>> Worker<AppState, R> {
         message: &str,
     ) -> color_eyre::Result<bool> {
         let mut tx = self.state.db().begin().await?;
-        let owned: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id = $1 AND locked_by = $2 FOR UPDATE)",
-        )
-        .bind(job.job_id)
-        .bind(&self.owner_token)
-        .fetch_one(&mut *tx)
-        .await?;
+        let owned: bool = sqlx::query_scalar(crate::contract::JOBS_DEAD_LETTER_EXISTS)
+            .bind(job.job_id)
+            .bind(&self.owner_token)
+            .fetch_one(&mut *tx)
+            .await?;
         if !owned {
             tracing::warn!(job_id = %job.job_id, "Dead-letter finalization lost ownership");
             return Ok(false);
         }
-        sqlx::query(
-            "INSERT INTO dead_letter_jobs (original_job_id, name, payload, context, priority,
-              error_count, last_error_message, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        )
-        .bind(job.job_id)
-        .bind(&job.name)
-        .bind(&job.payload)
-        .bind(&job.context)
-        .bind(job.priority)
-        .bind(count)
-        .bind(message)
-        .bind(job.created_at.to_sqlx())
-        .execute(&mut *tx)
-        .await?;
-        let deleted = sqlx::query("DELETE FROM jobs WHERE job_id = $1 AND locked_by = $2")
+        sqlx::query(crate::contract::JOBS_DEAD_LETTER_INSERT)
+            .bind(job.job_id)
+            .bind(&job.name)
+            .bind(&job.payload)
+            .bind(&job.context)
+            .bind(job.priority)
+            .bind(count)
+            .bind(message)
+            .bind(job.created_at.to_sqlx())
+            .execute(&mut *tx)
+            .await?;
+        let deleted = sqlx::query(crate::contract::JOBS_COMPLETION_DELETE)
             .bind(job.job_id)
             .bind(&self.owner_token)
             .execute(&mut *tx)
@@ -936,36 +911,12 @@ impl<AppState: AS, R: JobRegistry<AppState>> Worker<AppState, R> {
         use sqlx::Row;
         let claim_sent_at = tokio::time::Instant::now();
         let saturated = self.saturated_job_types();
-        let row = sqlx::query(
-            "WITH candidate AS MATERIALIZED (
-                SELECT job_id, locked_by AS previous_locked_by,
-                       error_count AS previous_error_count
-                FROM jobs
-                WHERE run_at <= NOW()
-                  AND name <> ALL($3::text[])
-                  AND (locked_by IS NULL OR locked_at < NOW() - $2::bigint * interval '1 microsecond')
-                  AND (locked_by IS NULL OR error_count < 2147483647)
-                ORDER BY priority DESC, run_at ASC, created_at ASC
-                LIMIT 1 FOR UPDATE SKIP LOCKED
-             ), updated AS (
-                UPDATE jobs AS j
-                SET locked_by = $1, locked_at = NOW(),
-                    error_count = j.error_count + CASE WHEN c.previous_locked_by IS NULL THEN 0 ELSE 1 END,
-                    last_error_message = CASE WHEN c.previous_locked_by IS NULL THEN j.last_error_message
-                      ELSE 'Job lease expired (previous worker: ' || c.previous_locked_by || ')' END,
-                    last_failed_at = CASE WHEN c.previous_locked_by IS NULL THEN j.last_failed_at ELSE NOW() END
-                FROM candidate AS c WHERE j.job_id = c.job_id
-                RETURNING j.job_id, j.name, j.payload, j.priority, j.run_at, j.created_at,
-                          j.context, j.error_count, j.last_error_message, j.last_failed_at
-             )
-             SELECT u.*, c.previous_locked_by, c.previous_error_count FROM updated u
-             JOIN candidate c ON u.job_id = c.job_id"
-        )
-        .bind(&self.owner_token)
-        .bind(self.reclaim_window_micros)
-        .bind(&saturated)
-        .fetch_optional(self.state.db())
-        .await?;
+        let row = sqlx::query(crate::contract::JOBS_CLAIM)
+            .bind(&self.owner_token)
+            .bind(self.reclaim_window_micros)
+            .bind(&saturated)
+            .fetch_optional(self.state.db())
+            .await?;
         let Some(row) = row else { return Ok(None) };
         let claimed = ClaimedJob {
             job: JobFromDB {
@@ -1037,48 +988,44 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
 /// enqueueing. Catching that here turns a silently dead worker into a failed
 /// start.
 ///
+/// The check is the shared schema contract (`crate::contract`): Postgres
+/// prepares every statement the jobs code runs and the parameter and result
+/// types are compared with what the worker binds and decodes.
+///
 /// Only a definite schema mismatch is an error. Anything else (database
 /// unreachable, pool timeout) is left to the worker loop, which already
 /// retries transient failures with backoff.
 async fn verify_jobs_schema(db: &sqlx::PgPool) -> color_eyre::Result<()> {
-    const UNDEFINED_COLUMN: &str = "42703";
-    const UNDEFINED_TABLE: &str = "42P01";
+    verify_jobs_schema_with(db, schema_contract_warn_only()).await
+}
 
-    let checks = [
-        "SELECT job_id, name, payload, priority, run_at, created_at, context, locked_by, \
-         locked_at, error_count, last_error_message, last_failed_at FROM jobs LIMIT 0",
-        "SELECT original_job_id, name, payload, context, priority, error_count, \
-         last_error_message, created_at FROM dead_letter_jobs LIMIT 0",
-    ];
+/// `CJA_SCHEMA_CONTRACT=warn` downgrades a definite mismatch from fatal to an
+/// `error!` log at worker start. Emergency valve only: default is fatal.
+fn schema_contract_warn_only() -> bool {
+    std::env::var("CJA_SCHEMA_CONTRACT").as_deref() == Ok("warn")
+}
 
-    for check in checks {
-        let Err(error) = sqlx::query(check).execute(db).await else {
-            continue;
-        };
-        let schema_mismatch = error
-            .as_database_error()
-            .and_then(sqlx::error::DatabaseError::code)
-            .is_some_and(|code| code == UNDEFINED_COLUMN || code == UNDEFINED_TABLE);
-        if schema_mismatch {
-            return Err(color_eyre::eyre::eyre!(
-                "The jobs schema is missing cja migrations ({error}). The job worker cannot \
-                 claim jobs until they are applied. If this app keeps its own copies of \
-                 cja's migrations, copy the missing files (`cja sync-migrations`) and run \
-                 them. If you are switching to `cja::db::run_migrations(&pool)` at \
-                 startup, set `set_ignore_missing(true)` on your own migrator and keep any \
-                 copies byte-identical to cja's; a database created by an older `cja new` \
-                 scaffold has a divergent `AddJobErrorTracking` checksum and needs its \
-                 `_sqlx_migrations` rows fixed by hand or a fresh database."
-            ));
+async fn verify_jobs_schema_with(db: &sqlx::PgPool, warn_only: bool) -> color_eyre::Result<()> {
+    use crate::contract::{ContractError, Group, check_schema_for};
+
+    match check_schema_for(db, &[Group::Jobs]).await {
+        Ok(()) => Ok(()),
+        Err(e @ ContractError::Mismatch(_)) if warn_only => {
+            tracing::error!(
+                error = %e,
+                "schema contract mismatch ignored because CJA_SCHEMA_CONTRACT=warn"
+            );
+            Ok(())
         }
-        tracing::warn!(
-            %error,
-            "Could not verify the jobs schema at startup; continuing, the worker loop will retry"
-        );
-        return Ok(());
+        Err(e @ ContractError::Mismatch(_)) => Err(e.into()),
+        Err(ContractError::Unverified(error)) => {
+            tracing::warn!(
+                %error,
+                "schema contract check could not complete (transient?); continuing, the worker loop will retry"
+            );
+            Ok(())
+        }
     }
-
-    Ok(())
 }
 
 /// Release database locks held by a worker.
@@ -1098,15 +1045,11 @@ async fn cleanup_worker_locks<AppState: AS, R: JobRegistry<AppState>>(
         .copied()
         .collect();
 
-    let result = sqlx::query(
-        "UPDATE jobs
-         SET locked_by = NULL, locked_at = NULL
-         WHERE locked_by = $1 AND NOT (job_id = ANY($2::uuid[]))",
-    )
-    .bind(&worker.owner_token)
-    .bind(&abandoned)
-    .execute(worker.state.db())
-    .await?;
+    let result = sqlx::query(crate::contract::JOBS_CLEANUP_LOCKS)
+        .bind(&worker.owner_token)
+        .bind(&abandoned)
+        .execute(worker.state.db())
+        .await?;
 
     tracing::info!(
         worker_id = %worker.id,
@@ -1202,12 +1145,18 @@ async fn cleanup_worker_locks<AppState: AS, R: JobRegistry<AppState>>(
 ///
 /// # Schema Check
 ///
-/// Before polling, the worker confirms the `jobs` and `dead_letter_jobs`
-/// tables have the columns its queries use, and returns an error if the
-/// database is missing cja migrations. Without this an out-of-date schema
-/// boots fine and then fails every claim silently. A database that is merely
-/// unreachable at startup is not an error; see transient error resilience
-/// above.
+/// Before polling, the worker runs the schema contract check for the jobs
+/// group: it acquires one connection from the pool (clearing that
+/// connection's prepared-statement cache so Postgres is asked afresh), asks
+/// Postgres to prepare every statement the worker runs against `jobs` and
+/// `dead_letter_jobs`, and compares parameter and result types. A definite
+/// mismatch is an error naming the statement and pointing at
+/// `cja migrate run`. Without this an out-of-date schema boots fine and then
+/// fails every claim silently. A database that is merely unreachable at
+/// startup is not an error; see transient error resilience above.
+///
+/// Emergency valve: with `CJA_SCHEMA_CONTRACT=warn` a mismatch is logged at
+/// `error!` and the worker starts anyway. Unset (the default) is fatal.
 ///
 /// # Lease Timing
 ///
@@ -3175,8 +3124,25 @@ mod tests {
         let error = run_worker_briefly(db).await.unwrap_err();
 
         let message = format!("{error:#}");
+        assert!(message.contains("jobs.claim"), "{message}");
         assert!(message.contains("error_count"), "{message}");
-        assert!(message.contains("missing cja migrations"), "{message}");
+        assert!(message.contains("cja migrate run"), "{message}");
+        assert!(!message.contains("sync-migrations"), "{message}");
+    }
+
+    /// The `warn` valve downgrades a mismatch; the default stays fatal.
+    #[sqlx::test]
+    async fn test_schema_contract_warn_mode_continues_on_mismatch(db: sqlx::PgPool) {
+        sqlx::query("ALTER TABLE jobs DROP COLUMN error_count")
+            .execute(&db)
+            .await
+            .unwrap();
+
+        verify_jobs_schema_with(&db, true)
+            .await
+            .expect("warn mode must not fail the worker start");
+        let error = verify_jobs_schema_with(&db, false).await.unwrap_err();
+        assert!(format!("{error:#}").contains("error_count"));
     }
 
     #[sqlx::test]
@@ -3190,7 +3156,7 @@ mod tests {
 
         let message = format!("{error:#}");
         assert!(message.contains("dead_letter_jobs"), "{message}");
-        assert!(message.contains("missing cja migrations"), "{message}");
+        assert!(message.contains("cja migrate run"), "{message}");
     }
 
     /// An unreachable database is the worker loop's problem, not a reason to

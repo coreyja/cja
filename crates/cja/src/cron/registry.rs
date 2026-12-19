@@ -511,15 +511,10 @@ impl<AppState: AS> CronJob<AppState> {
     /// single authority for paused-ness.
     #[cfg(feature = "jobs")]
     async fn is_paused(tx: &mut sqlx::PgConnection, name: &str) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (
-                SELECT 1 FROM cron_pauses
-                WHERE name = $1 AND paused_until > clock_timestamp()
-            )",
-        )
-        .bind(name)
-        .fetch_one(tx)
-        .await
+        sqlx::query_scalar::<_, bool>(crate::contract::CRONS_IS_PAUSED)
+            .bind(name)
+            .fetch_one(tx)
+            .await
     }
 
     /// Claim this cron's due interval, if it is due and not paused.
@@ -579,28 +574,23 @@ impl<AppState: AS> CronJob<AppState> {
             tracing::debug!(cron.name = self.name, "Cron paused; skipping claim");
             return Ok(None);
         }
-        let existing = sqlx::query_as::<_, (jiff_sqlx::Timestamp,)>(
-            "SELECT last_run_at FROM crons WHERE name = $1 FOR UPDATE NOWAIT",
-        )
-        .bind(self.name)
-        .fetch_optional(&mut *tx)
-        .await;
-        let last_run = match existing {
-            Ok(Some((at,))) => Some(at.to_jiff()),
-            Ok(None) => {
-                let inserted = sqlx::query(
-                    "INSERT INTO crons (cron_id, name, last_run_at, created_at, updated_at)
-                     VALUES ($1, $2, clock_timestamp(), clock_timestamp(), clock_timestamp())
-                     ON CONFLICT (name) DO NOTHING RETURNING cron_id",
-                )
-                .bind(uuid::Uuid::new_v4())
+        let existing =
+            sqlx::query_as::<_, (jiff_sqlx::Timestamp,)>(crate::contract::CRONS_CLAIM_SELECT)
                 .bind(self.name)
                 .fetch_optional(&mut *tx)
                 .await;
+        let last_run = match existing {
+            Ok(Some((at,))) => Some(at.to_jiff()),
+            Ok(None) => {
+                let inserted = sqlx::query(crate::contract::CRONS_INSERT_ROW)
+                    .bind(uuid::Uuid::new_v4())
+                    .bind(self.name)
+                    .fetch_optional(&mut *tx)
+                    .await;
                 match inserted {
                     Ok(Some(_)) => None,
                     Ok(None) => match sqlx::query_as::<_, (jiff_sqlx::Timestamp,)>(
-                        "SELECT last_run_at FROM crons WHERE name = $1 FOR UPDATE NOWAIT",
+                        crate::contract::CRONS_CLAIM_SELECT,
                     )
                     .bind(self.name)
                     .fetch_one(&mut *tx)
@@ -622,7 +612,7 @@ impl<AppState: AS> CronJob<AppState> {
             Err(err) => return Err(TickError::SqlxError(err)),
         };
         let claim_time =
-            match sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT clock_timestamp()")
+            match sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(crate::contract::CRONS_CLOCK)
                 .fetch_one(&mut *tx)
                 .await
             {
@@ -710,12 +700,11 @@ impl<AppState: AS> CronJob<AppState> {
         mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
         claim_time: jiff::Timestamp,
     ) -> Result<bool, TickError> {
-        if let Err(err) =
-            sqlx::query("UPDATE crons SET last_run_at = $1, updated_at = $1 WHERE name = $2")
-                .bind(claim_time.to_sqlx())
-                .bind(self.name)
-                .execute(&mut *tx)
-                .await
+        if let Err(err) = sqlx::query(crate::contract::CRONS_RESTAMP)
+            .bind(claim_time.to_sqlx())
+            .bind(self.name)
+            .execute(&mut *tx)
+            .await
         {
             if skip_recoverable(self.name, "cron update", &err) {
                 return Ok(false);
@@ -4346,7 +4335,8 @@ mod test {
         let message = errors[0].fields.get("message").cloned();
         let message = message.unwrap_or_default();
         assert!(message.contains("cron_pauses"), "{message}");
-        assert!(message.contains("sync-migrations"), "{message}");
+        assert!(message.contains("cja migrate run"), "{message}");
+        assert!(!message.contains("sync-migrations"), "{message}");
     }
 }
 

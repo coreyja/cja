@@ -127,7 +127,7 @@ impl<AppState: AS> Worker<AppState> {
         // read can carry a stamp later than `db_now`; the pre-filter passes
         // such a stamp through as due and the claim re-check — with a fresh
         // clock_timestamp() — decides.
-        let db_now = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT clock_timestamp()")
+        let db_now = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(crate::contract::CRONS_CLOCK)
             .fetch_one(self.state.db())
             .await?
             .to_jiff();
@@ -137,11 +137,10 @@ impl<AppState: AS> Worker<AppState> {
         // scaffolded-app run instructions create, on a database that has no
         // `crons` table until boot-time migrations run — so a macro here
         // would break compiling a freshly scaffolded app.
-        let last_runs = sqlx::query_as::<_, (String, jiff_sqlx::Timestamp)>(
-            "SELECT name, last_run_at FROM crons",
-        )
-        .fetch_all(self.state.db())
-        .await?;
+        let last_runs =
+            sqlx::query_as::<_, (String, jiff_sqlx::Timestamp)>(crate::contract::CRONS_READ_ALL)
+                .fetch_all(self.state.db())
+                .await?;
 
         let last_run_map: HashMap<String, jiff::Timestamp> = last_runs
             .into_iter()
@@ -223,37 +222,31 @@ impl<AppState: AS> Worker<AppState> {
     }
 }
 
-/// One-shot schema probe at worker start, like `verify_jobs_schema`
-/// (crates/cja/src/jobs/worker.rs) but log-only. The ERROR can be transient
-/// if another instance is still migrating. If this app keeps its own copies
-/// of cja's migrations and has not copied `AddCronPauses`, every due cron's
-/// claim fails on every tick with `relation "cron_pauses" does not exist`.
-/// Log one ERROR naming the fix at boot instead of leaving the per-tick
-/// errors as the only signal. Log-only: `run` returns `()`.
+/// One-shot schema probe at worker start: the shared schema contract for the
+/// cron group, like `verify_jobs_schema` (crates/cja/src/jobs/worker.rs) but
+/// log-only. The ERROR can be transient if another instance is still
+/// migrating. If this app is missing `AddCronPauses`, every due cron's claim
+/// fails on every tick with `relation "cron_pauses" does not exist`. Log one
+/// ERROR naming the fix at boot instead of leaving the per-tick errors as the
+/// only signal. Never fails boot.
 async fn verify_cron_pauses_schema(db: &sqlx::PgPool) {
-    let Err(error) = sqlx::query("SELECT name, paused_until, paused_at FROM cron_pauses LIMIT 0")
-        .execute(db)
-        .await
-    else {
-        return;
-    };
-    let mismatch = error
-        .as_database_error()
-        .and_then(sqlx::error::DatabaseError::code)
-        .is_some_and(|code| matches!(code.as_ref(), "42P01" | "42703"));
-    if mismatch {
-        tracing::error!(
-            %error,
-            "The cron schema is missing cja migrations (cron_pauses). Cron claims will \
-             fail every tick until it is applied. If this app keeps its own copies of \
-             cja's migrations, copy the missing files (`cja sync-migrations`) and run \
-             them; if you use `cja::db::run_migrations(&pool)` at boot, check which \
-             migrator actually ran."
-        );
-    } else {
-        tracing::warn!(
-            %error,
-            "Could not verify the cron_pauses schema at startup; continuing"
-        );
+    use crate::contract::{ContractError, Group, check_schema_for};
+
+    match check_schema_for(db, &[Group::Crons]).await {
+        Ok(()) => {}
+        Err(error @ ContractError::Mismatch(_)) => {
+            tracing::error!(
+                %error,
+                "The cron schema does not match cja's statements (cron_pauses or crons). \
+                 Cron claims will fail every tick until the framework migrations are \
+                 applied: run `cja migrate run`, or check which migrator actually ran at boot."
+            );
+        }
+        Err(ContractError::Unverified(error)) => {
+            tracing::warn!(
+                %error,
+                "Could not verify the cron schema at startup; continuing"
+            );
+        }
     }
 }

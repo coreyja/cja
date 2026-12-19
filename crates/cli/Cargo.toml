@@ -18,6 +18,11 @@ clap = { version = "4.5", features = ["derive"] }
 anyhow = "1.0"
 toml = "1.1"
 serde_json = "1.0"
+# `cja migrate` runs the same merged-migrator code an app's boot path does.
+# `version` must match [workspace.package] version (see docs/development.md).
+cja = { path = "../cja", version = "0.0.1", default-features = false, features = ["postgres"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tracing-subscriber.workspace = true
 
 [build-dependencies]
 vergen = { version = "8", features = ["build", "git", "gitcl"] }
@@ -26,6 +31,9 @@ vergen = { version = "8", features = ["build", "git", "gitcl"] }
 assert_cmd = "2.0"
 assert_fs = "1.1"
 predicates = "3.1"
+tempfile = "3"
+cja = { path = "../cja", version = "0.0.1", default-features = false, features = ["postgres", "testing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true

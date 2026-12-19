@@ -183,6 +183,21 @@ let pool = cja::db::connect_and_migrate(
 Apps with no migrations of their own can use `cja::db::run_migrations(&pool)`.
 Don't hand-roll the lock; see [Migrations](#migrations).
 
+Add one contract test so schema drift fails CI:
+
+```rust
+// In your lib crate, with `cja::combined_migrator!();` declared. Fails your CI,
+// not your deploy, when the database no longer matches the SQL cja runs.
+#[sqlx::test(migrator = "crate::MIGRATOR")]
+async fn schema_contract_passes(pool: sqlx::PgPool) {
+    cja::db::check_schema(&pool).await.unwrap();
+}
+```
+
+`cja migrate run` / `cja migrate status` apply or inspect the same merged set
+from the command line, using the cja revision your `Cargo.lock` pins.
+
+
 ### 3. Wire Up `main()`
 
 ```rust
@@ -634,6 +649,16 @@ pooler.
 For `#[sqlx::test]`, declare `cja::combined_migrator!();` in your lib crate and
 use `#[sqlx::test(migrator = "crate::MIGRATOR")]` (see `cja::testing`).
 
+### Schema contract: `cja::db::check_schema()`
+
+Every statement cja runs against its tables is defined once (`cja::contract`);
+the job worker's startup check, `cja migrate status` and `cja::db::check_schema`
+all ask Postgres to prepare those same statements and compare parameter and
+result types. A mismatch names the statement and the problem and points at
+`cja migrate run`. Extra columns an app adds to a cja table are fine. If you
+use `cja-passkey`, also call `cja_passkey::check_schema(&pool)`. See
+[the migrations guide](https://github.com/coreyja/cja/blob/main/docs/migrations.md#9-the-cja-migrate-cli).
+
 ### Framework-only apps: `cja::db::run_migrations()`
 
 ```rust
@@ -646,8 +671,8 @@ Do not add your own migrations on top of it; use `migrate_all` instead.
 ### Legacy: copied migrations
 
 Apps that still keep copies of cja's migration files (in their own
-`migrations/`) can keep syncing them with `cja sync-migrations` until they move
-to the combined migrator (DEV-1354). See the [migrations
+`migrations/`) can keep syncing them with `cja sync-migrations` (it reads the
+cja your `Cargo.lock` pins) until they move to the combined migrator (DEV-1354). See the [migrations
 guide](https://github.com/coreyja/cja/blob/main/docs/migrations.md) for adopting
 `connect_and_migrate` and rewriting renumbered or hand-merged copies.
 

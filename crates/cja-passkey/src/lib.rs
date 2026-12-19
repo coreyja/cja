@@ -1,10 +1,12 @@
 //! Passkeys for app-owned accounts. See README.md for the host transaction and session contract.
 mod authentication;
 mod challenge;
+pub mod contract;
 mod credentials;
 mod registration;
 
 pub use authentication::{Authenticated, LoginAttempt};
+pub use contract::{ContractError, ContractProblem, check_schema};
 pub use credentials::{CredentialSummary, RevokeOutcome, list, rename, revoke};
 pub use registration::{Enrollment, VerifiedRegistration};
 use url::Url;

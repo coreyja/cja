@@ -234,3 +234,110 @@ Rules:
    adoption PR; verify `_sqlx_migrations` and `Migration lock unlocked` in logs.
 2. Rollback: inverse guarded ledger statement first, then redeploy the old
    binary.
+
+## 9. The `cja migrate` CLI
+
+`cja migrate run` and `cja migrate status` (the `cja` binary from `cja-cli`)
+apply or inspect the same merged set the boot path uses, so developers and CI
+no longer need `sqlx migrate run`. `sqlx migrate add` and `cargo sqlx prepare`
+keep working as before.
+
+```bash
+cja migrate run     # apply cja's migrations (locked revision) + the app's, as one set
+cja migrate status  # read-only: pending/applied/drifted/dirty + schema contract
+```
+
+Use a direct Postgres endpoint via `DATABASE_URL` or `--database-url`.
+The CLI reads `sqlx.toml` from the selected package or virtual root. To change
+the default `migrations/` directory, set `migrations-dir = "./ddl"` under
+`[migrate]`. Include the leading `./` for a single directory name, as
+required by `sqlx::migrate!()`.
+`--source <DIR>` overrides that path and resolves relative to the current
+directory. If the default `migrations/` directory is absent and no path is
+configured, the CLI applies only cja's migrations.
+
+**Locked-revision discovery.** The CLI never embeds cja's migrations. It runs
+`cargo metadata --locked`, walks the resolved dependency graph from the selected
+app package and reads `migrations/` from that cja checkout, so the installed CLI
+version does not matter. A missing or stale `Cargo.lock` is an error (exit 2),
+never an unlocked fallback. In a workspace: `--manifest-path` selects a package;
+otherwise the package whose directory is the current directory; otherwise every
+member (a virtual root uses one shared directory at the workspace root).
+If the selected members reach more than one distinct cja package, the CLI lists
+the candidates and refuses; rerun with `--manifest-path` or from the member's
+directory. `cja sync-migrations` uses the same discovery.
+
+**`status` is strictly read-only**: no advisory lock, no DDL, no ledger writes.
+It reports pending versions, checksum drift, successful unrelated (sibling)
+rows (ignored), and every failed (`success = false`) row as dirty, including
+unknown versions, because sqlx refuses to run at all with any dirty row.
+A known row can be both dirty and drifted. In that case, the CLI reports both. It
+exits 1 on drift, a dirty row, a contract failure or an unverified contract.
+`run` keeps the boot path's refusal: applied-checksum drift stops it before any
+pending DDL runs (section 5). Neither command repairs a ledger.
+
+**Version skew.** `status` runs the contract check compiled into the CLI only
+when the locked cja's `src/contract.rs` is byte-identical to the one the CLI
+was built with. Otherwise it still reports migrations, prints `schema contract:
+unverified` with the reason, never prepares the CLI's own statements, and exits
+1: the authoritative check is the one compiled against the app's locked cja,
+i.e. the app's contract test below. Identity is irrelevant to `run`.
+
+**Limits.** Like boot, the CLI requires `table-name = "_sqlx_migrations"`
+and an empty `create-schemas` list. The CLI also rejects `ignored-chars`
+because the runtime loader would compute different checksums. These checks
+apply even with `--source`. Both commands exit 2 before connecting if settings are
+invalid or a supplied path fails to resolve to a readable directory.
+`run` exits 0 on success and 1 on execution failure. `status` exits 0 for a
+clean report and 1 for problems.
+
+A CI step: `cja migrate status --database-url "$DATABASE_URL"`.
+
+## 10. The schema contract check
+
+Every statement cja runs against its own tables (job enqueue/claim/complete/
+fail, dead-lettering, crons, sessions) is defined once in
+`crates/cja/src/contract.rs`. The runtime code binds those constants, and the
+check asks Postgres to *prepare* the very same statements (nothing executes) and
+compares parameter and result column types with what cja binds and decodes. It
+fails on a missing table or column, a type mismatch, or a statement Postgres
+rejects, names the statement and the problem, collects EVERY problem in one
+report, and points at `cja migrate run`. Columns an app adds to a cja table are
+fine.
+
+It runs in three places:
+
+- **Worker startup** (jobs group). A definite mismatch is fatal; an unreachable
+  database, closed pool or timeout logs a warning and falls through to the
+  retrying worker loop. If the check is interrupted after finding problems, the
+  report says "coverage incomplete" and is still fatal. The cron worker runs the
+  same check for its group, log-only.
+- **`cja migrate status`** (see above).
+- **Your CI**, with one test:
+
+```rust
+#[sqlx::test(migrator = "crate::MIGRATOR")]
+async fn schema_contract_passes(pool: sqlx::PgPool) {
+    cja::db::check_schema(&pool).await.unwrap();
+}
+```
+
+`cja::db::check_schema` is strict (an unverifiable check is `Err` too) and covers
+the core groups only (jobs, crons, sessions). `check_schema_for(pool, &[Group::Jobs])`
+restricts it. Apps using passkeys also call `cja_passkey::check_schema(&pool)`;
+a jobs-only consumer never needs the passkey schema.
+
+The check acquires ONE connection from the pool you pass (normal pool wait
+applies; release your own leases first on a single-connection pool) and clears
+that connection's prepared-statement cache so Postgres is asked afresh.
+
+**Emergency valve.** `CJA_SCHEMA_CONTRACT=warn` makes the worker log a definite
+mismatch at `error!` and start anyway. It is not a fix: the default (unset) is
+fatal, there is no `off`, and `check_schema` / `cja migrate status` ignore it.
+Postgres infers parameter types from context; if a supported Postgres version
+infers differently from the contract, the check fails loudly and the contract
+is what gets fixed.
+
+Adopting in an existing app (DEV-1354, Arena first): reconcile the schema and
+the ledger first (section 5), record the prior state, and keep the adoption
+guarded and reversible. The CLI never rewrites a ledger or edits an app.

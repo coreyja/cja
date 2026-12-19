@@ -233,19 +233,16 @@ pub(crate) async fn enqueue_on_connection<AppState: AS, J: Job<AppState>>(
     created_at: jiff::Timestamp,
     job_id: uuid::Uuid,
 ) -> Result<uuid::Uuid, EnqueueError> {
-    sqlx::query(
-        "INSERT INTO jobs (job_id, name, payload, priority, run_at, created_at, context)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
-    )
-    .bind(job_id)
-    .bind(J::NAME)
-    .bind(serde_json::to_value(job)?)
-    .bind(priority.unwrap_or(0))
-    .bind(created_at.to_sqlx())
-    .bind(created_at.to_sqlx())
-    .bind(context)
-    .execute(conn)
-    .await?;
+    sqlx::query(crate::contract::JOBS_ENQUEUE)
+        .bind(job_id)
+        .bind(J::NAME)
+        .bind(serde_json::to_value(job)?)
+        .bind(priority.unwrap_or(0))
+        .bind(created_at.to_sqlx())
+        .bind(created_at.to_sqlx())
+        .bind(context)
+        .execute(conn)
+        .await?;
     Ok(job_id)
 }
 
