@@ -1564,7 +1564,12 @@ mod tests {
                 .bind(Self::NAME)
                 .execute(app_state.db())
                 .await?;
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            // 60s: the boundary test's durable heartbeat waits must finish
+            // observing their refreshes before the body completes (body
+            // completion DELETEs the row). The other two LongJob users — the
+            // watchdog test and the lost-ownership test — never reach body
+            // completion: each ends via LeaseLost or abort.
+            tokio::time::sleep(Duration::from_secs(60)).await;
             Ok(())
         }
     }
@@ -2121,12 +2126,20 @@ mod tests {
         assert!(format!("{error:#}").contains("reclaim window"));
     }
 
-    async fn wait_for<T, F, Fut>(mut check: F) -> T
+    async fn wait_for<T, F, Fut>(check: F) -> T
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Option<T>>,
     {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        wait_for_up_to(Duration::from_secs(10), check).await
+    }
+
+    async fn wait_for_up_to<T, F, Fut>(limit: Duration, mut check: F) -> T
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Option<T>>,
+    {
+        tokio::time::timeout(limit, async {
             loop {
                 if let Some(value) = check().await {
                     return value;
@@ -2135,7 +2148,7 @@ mod tests {
             }
         })
         .await
-        .expect("expected durable job state within 10 seconds")
+        .unwrap_or_else(|_| panic!("expected durable job state within {limit:?}"))
     }
 
     /// Wait until the job body is executing. Cancelling as soon as the row is
@@ -4684,18 +4697,43 @@ mod tests {
     }
 
     #[sqlx::test]
+    #[allow(clippy::too_many_lines)] // scoped: the four phases of one boundary property belong together
     async fn test_live_job_heartbeat_survives_boundary_failed_ticks(db: sqlx::PgPool) {
         use std::sync::{Arc, atomic::Ordering};
+        // 15s / 3s = 5 intervals: k-2 = 3 failed ticks are the tolerated boundary —
+        // the same 5:1 window:interval ratio as the pre-rewrite 4s/800ms test
+        // (production defaults are 4:1 — 30s interval / 120s window, worker.rs:32-34 —
+        // and validate() only demands >= 3 intervals, worker.rs:383-396).
+        // Under healthy scheduling the recovery tick fires at 4x3s = 12s: the
+        // first tick sleeps a full interval from the claim send (worker.rs:672)
+        // and each later tick a full interval from its actual send (worker.rs:707),
+        // so tick delays accumulate rather than heal. Two independent budgets
+        // keep recovery inside the watchdog deadline at claim + 13.5s (window -
+        // interval/2 from the claim, the tracker's last refresh before recovery;
+        // worker.rs:469-471): the per-query round-trip timeout of interval/3 = 1s
+        // (worker.rs:724) and a 1.5s cumulative scheduling margin — a runner whose
+        // ticks slip past 13.5s abandons the lease (production-correct backstop)
+        // and phase 2's fail-fast reports it. Every boundary assertion below is
+        // DB time (NOW() on both sides), so a slow client or slow DB cannot flip
+        // it; the first observed refresh must ALSO clear the claim plus three
+        // intervals (phase 2's stale_advance assert), so a heartbeat writing a
+        // backdated locked_at cannot pass.
+        let heartbeat_interval = Duration::from_secs(3);
+        let reclaim_window = Duration::from_secs(15);
+        let limit = Duration::from_secs(60);
+        let interval_us: i64 = heartbeat_interval.as_micros().try_into().unwrap();
+        let window_us: i64 = reclaim_window.as_micros().try_into().unwrap();
+
+        // Phase 1 — claim and start. wait_until_started is the synchronization
+        // primitive: a locked row proves only that the claim committed.
         let state = test_state(db.clone());
         LongJob
             .enqueue(state.clone(), "long".into(), None)
             .await
             .unwrap();
-        // CI runs ten feature lanes against separate PostgreSQL containers at
-        // once. Give this sustained-heartbeat test enough scheduling margin.
         let lease = JobWorkerConfig {
-            heartbeat_interval: Duration::from_millis(800),
-            reclaim_window: Duration::from_secs(4),
+            heartbeat_interval,
+            reclaim_window,
             ..Default::default()
         };
         let worker = Arc::new(
@@ -4710,29 +4748,95 @@ mod tests {
             .unwrap(),
         );
         let claimed = worker.fetch_next_job().await.unwrap().unwrap();
+        let job_id = claimed.job.job_id;
         let initial: jiff_sqlx::Timestamp =
             sqlx::query_scalar("SELECT locked_at FROM jobs WHERE job_id = $1")
-                .bind(claimed.job.job_id)
+                .bind(job_id)
                 .fetch_one(&db)
                 .await
                 .unwrap();
-        // 4s / 800ms = 5 intervals: k-2 failures are the tolerated boundary.
+        // 3 failed ticks (of 5) are the tolerated boundary; tick 4 recovers.
         worker.fail_heartbeats.store(3, Ordering::SeqCst);
         let runner = tokio::spawn({
             let worker = Arc::clone(&worker);
             async move { worker.run_next_job(claimed).await }
         });
         wait_until_started(&db, LongJob::NAME).await;
-        let advanced = wait_for(|| async {
-            let current: jiff_sqlx::Timestamp =
-                sqlx::query_scalar("SELECT locked_at FROM jobs WHERE name = 'LongJob'")
-                    .fetch_one(&db)
-                    .await
-                    .unwrap();
-            (current > initial && worker.fail_heartbeats.load(Ordering::SeqCst) == 0)
-                .then_some(current)
+
+        // Phase 2 — recovery and cadence, durable waits (no competitor
+        // running). The live phase deliberately asserts `locked_at` advancing
+        // — the property under test — unlike the DEV-1694 (cja#71) flake fix,
+        // which asserted `started_at`: do not "fix" this phase to `started_at`;
+        // that would stop pinning that the heartbeat loop keeps `locked_at`
+        // fresh. No reclaim can fire mid-test: exactly 3 of 5 intervals are
+        // silenced, with recovery by tick 4.
+        let first_refresh: jiff_sqlx::Timestamp = wait_for_up_to(limit, || async {
+            assert!(
+                !runner.is_finished(),
+                "runner abandoned the lease before boundary recovery (the recovery heartbeat missed its 1s round-trip budget or slipped past the watchdog)"
+            );
+            let row: Option<(jiff_sqlx::Timestamp, bool, Option<String>, i32)> =
+                sqlx::query_as(
+                    "SELECT locked_at,
+                            (locked_at > $1 AND locked_at < $1 + $2::bigint * interval '1 microsecond') AS stale_advance,
+                            locked_by, error_count
+                     FROM jobs WHERE name = 'LongJob'",
+                )
+                .bind(initial)
+                .bind(3 * interval_us)
+                .fetch_optional(&db)
+                .await
+                .unwrap();
+            assert!(
+                !row.as_ref().is_some_and(|(_, stale_advance, _, _)| *stale_advance),
+                "heartbeat advanced locked_at to a stale value: the first live advance is below the claim plus three intervals — a heartbeat writing a backdated locked_at (e.g. NOW() - 4 intervals) leaves a live lease reclaimable while its job still runs"
+            );
+            row.filter(|(locked_at, _, locked_by, error_count)| {
+                *locked_at > initial
+                    && locked_by.as_deref() == Some(worker.owner_token.as_str())
+                    && *error_count == 0
+                    && worker.fail_heartbeats.load(Ordering::SeqCst) == 0
+            })
+            .map(|(locked_at, _, _, _)| locked_at)
         })
         .await;
+        // The heartbeat loop keeps running after the first success: a second
+        // refresh must land beyond the first.
+        wait_for_up_to(limit, || async {
+            assert!(
+                !runner.is_finished(),
+                "runner abandoned the lease after boundary recovery (sustained heartbeats missed their 1s round-trip budget or slipped past the watchdog)"
+            );
+            let current: Option<jiff_sqlx::Timestamp> = sqlx::query_scalar(
+                "SELECT locked_at FROM jobs WHERE name = 'LongJob'",
+            )
+            .fetch_optional(&db)
+            .await
+            .unwrap();
+            current.filter(|t| *t > first_refresh)
+        })
+        .await;
+        assert!(!runner.is_finished());
+
+        // Phase 3 — freeze the row: dropping the run future stops the
+        // heartbeat loop, the body, and finalization; the row stays locked by
+        // the worker. Do NOT use fail_heartbeats = u32::MAX instead of the
+        // abort: the runner would stay alive, so body completion DELETEs the
+        // row (DELETE FROM jobs WHERE job_id = $1 AND locked_by = $2) or
+        // LeaseLost completes the runner mid-probe.
+        runner.abort();
+        let _ = runner.await;
+        let frozen: (i32, Option<String>) =
+            sqlx::query_as("SELECT error_count, locked_by FROM jobs WHERE job_id = $1")
+                .bind(job_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(frozen.0, 0);
+        assert_eq!(frozen.1.as_deref(), Some(worker.owner_token.as_str()));
+
+        // Phase 4 — DB-time boundary probes with a real competitor. A None
+        // claim does not mutate the row, so both probes share it.
         let competitor = Worker::new(
             state,
             Jobs,
@@ -4742,22 +4846,64 @@ mod tests {
             lease,
         )
         .unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(13);
-        while tokio::time::Instant::now() < deadline {
-            assert!(competitor.fetch_next_job().await.unwrap().is_none());
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let row: (i32, jiff_sqlx::Timestamp) =
-            sqlx::query_as("SELECT error_count, locked_at FROM jobs WHERE name = 'LongJob'")
+        // Probe A: the tolerated boundary (aged to window - interval) must
+        // NOT be reclaimed.
+        let aged = sqlx::query(
+            "UPDATE jobs SET locked_at = NOW() - $2::bigint * interval '1 microsecond'
+             WHERE job_id = $1 AND locked_by = $3",
+        )
+        .bind(job_id)
+        .bind(window_us - interval_us)
+        .bind(&worker.owner_token)
+        .execute(&db)
+        .await
+        .unwrap();
+        assert_eq!(aged.rows_affected(), 1);
+        assert!(competitor.fetch_next_job().await.unwrap().is_none());
+        // Probe B: one more failure than the window allows (aged to window +
+        // interval/8) must be reclaimed and charged.
+        let aged = sqlx::query(
+            "UPDATE jobs SET locked_at = NOW() - $2::bigint * interval '1 microsecond'
+             WHERE job_id = $1 AND locked_by = $3",
+        )
+        .bind(job_id)
+        .bind(window_us + interval_us / 8)
+        .bind(&worker.owner_token)
+        .execute(&db)
+        .await
+        .unwrap();
+        assert_eq!(aged.rows_affected(), 1);
+        let stolen = competitor
+            .fetch_next_job()
+            .await
+            .unwrap()
+            .expect("a lease one interval past the reclaim window must be reclaimable");
+        assert_eq!(stolen.job.job_id, job_id);
+        assert_eq!(stolen.job.error_count, 1);
+        assert_eq!(
+            stolen.previous_locked_by.as_deref(),
+            Some(worker.owner_token.as_str())
+        );
+        assert!(
+            stolen
+                .job
+                .last_error_message
+                .unwrap()
+                .contains(&worker.owner_token)
+        );
+        let final_row: (i32, Option<String>) =
+            sqlx::query_as("SELECT error_count, locked_by FROM jobs WHERE job_id = $1")
+                .bind(job_id)
                 .fetch_one(&db)
                 .await
                 .unwrap();
-        assert_eq!(row.0, 0);
-        assert!(row.1 > advanced);
-        assert!(!runner.is_finished());
-        runner.abort();
-        let _ = runner.await;
+        assert_eq!(final_row.0, 1);
+        assert_eq!(
+            final_row.1.as_deref(),
+            Some(competitor.owner_token.as_str())
+        );
         cleanup_worker_locks(&worker).await.unwrap();
+        cleanup_worker_locks(&competitor).await.unwrap();
     }
 
     #[sqlx::test]
