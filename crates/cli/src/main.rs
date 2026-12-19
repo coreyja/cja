@@ -1023,7 +1023,6 @@ use cja::{
     server::{
         cookies::CookieKey,
         routes::{RouterExt as _, TypedPath},
-        run_server_until,
 ",
     );
 
@@ -1035,11 +1034,9 @@ use cja::{
     imports.push_str(
         r"    },
     setup::TracingConfig,
-    tasks::{ShutdownBudget, Supervisor},
 };
 use maud::html;
 use sqlx::PgPool;
-use tracing::info;
 ",
     );
 
@@ -1052,7 +1049,7 @@ use tracing::info;
     imports
 }
 
-fn generate_app_skeleton() -> &'static str {
+fn generate_app_skeleton(no_jobs: bool, no_cron: bool) -> String {
     r#"
 #[derive(Clone)]
 struct AppState {
@@ -1087,15 +1084,7 @@ impl cja::app_state::AppState for AppState {
     }
 }
 
-fn main() -> cja::Result<()> {
-    // Create and run the tokio runtime
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()?
-        .block_on(async { run_application().await })
-}
-
+@@BOOT@@
 #[tracing::instrument(err)]
 pub async fn setup_db_pool() -> cja::Result<PgPool> {
     let database_url = std::env::var("DATABASE_URL").wrap_err("DATABASE_URL must be set")?;
@@ -1119,15 +1108,8 @@ fn routes(app_state: AppState) -> axum::Router {
         .merge(cja::server::health_router::<AppState>())
         .with_state(app_state)
 }
-
-/// Check if a feature is enabled based on environment variables
-fn is_feature_enabled(feature: &str) -> bool {
-    let env_var_name = format!("{feature}_DISABLED");
-    let value = std::env::var(&env_var_name).unwrap_or_else(|_| "false".to_string());
-
-    value != "true"
-}
 "#
+    .replace("@@BOOT@@", &generate_boot_block(no_jobs, no_cron))
 }
 
 fn generate_session_handler(no_sessions: bool) -> &'static str {
@@ -1209,91 +1191,57 @@ async fn root(_: Home, Session(session): Session<SiteSession>) -> impl IntoRespo
     }
 }
 
-fn generate_run_application(no_jobs: bool, no_cron: bool) -> String {
-    let mut tasks = String::from(
-        r#"
-async fn run_application() -> cja::Result<()> {
-    let telemetry_handle = TracingConfig::new(env!("CARGO_CRATE_NAME")).version(env!("CARGO_PKG_VERSION")).init()?;
+/// The generated `main()`: `cja::run` owns telemetry init and flush, and the
+/// `spawn_*` helpers honor `SERVER_DISABLED`/`JOBS_DISABLED`/`CRON_DISABLED`.
+fn generate_boot_block(no_jobs: bool, no_cron: bool) -> String {
+    let mut main = String::from(
+        r#"fn main() -> cja::Result<()> {
+    // Create and run the tokio runtime
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?
+        .block_on(cja::run(
+            TracingConfig::new(env!("CARGO_CRATE_NAME")).version(env!("CARGO_PKG_VERSION")),
+            |mut supervisor| async move {
+                let app_state = AppState::from_env().await?;
 
-    // Keep this handle and call shutdown on every exit path. Binding it to
-    // `_handle` only hides must_use; it loses buffered Eyes/PostHog data.
-    // Hold the outcome while telemetry flushes, so an early `?` inside
-    // `run_tasks` (a boot failure) still gets its last events out.
-    let result = run_tasks().await;
-    if let Err(error) = &result {
-        tracing::error!(error = %format_args!("{error:#}"), "application tasks failed");
-    }
-    let flush = telemetry_handle.shutdown().await;
-    if result.is_ok() { flush?; }
-    result
-}
-
-async fn run_tasks() -> cja::Result<()> {
-    let app_state = AppState::from_env().await?;
-
-    // Registers SIGTERM/SIGINT and owns the shutdown sequence.
-    let mut supervisor = Supervisor::new(ShutdownBudget::from_env())?;
-    let shutdown = supervisor.shutdown_token();
-
-    if is_feature_enabled("SERVER") {
-        info!("Server Enabled");
-        supervisor.spawn(
-            "server",
-            run_server_until(routes(app_state.clone()), shutdown.clone().cancelled_owned()),
-        );
-    } else {
-        info!("Server Disabled");
-    }
+                // Each spawn honors its `*_DISABLED` env var; the builder
+                // closures only run when the role is enabled.
+                supervisor.spawn_server(|| Ok(routes(app_state.clone())))?;
 "#,
     );
 
-    // Add jobs worker if jobs are enabled
     if !no_jobs {
-        tasks.push_str(
-            r#"
-    if is_feature_enabled("JOBS") {
-        info!("Jobs Enabled");
-        supervisor.spawn(
-            "jobs",
-            cja::jobs::worker::job_worker(
-                app_state.clone(),
-                jobs::Jobs,
-                Duration::from_mins(1),
-                cja::jobs::DEFAULT_MAX_RETRIES,
-                shutdown.clone(),
-                Default::default(),
-            ),
-        );
-    } else {
-        info!("Jobs Disabled");
-    }
-"#,
+        main.push_str(
+            r"                supervisor.spawn_jobs(
+                    app_state.clone(),
+                    jobs::Jobs,
+                    Duration::from_mins(1),
+                    cja::jobs::DEFAULT_MAX_RETRIES,
+                );
+",
         );
     }
 
-    // Add cron worker if cron is enabled (cron requires jobs, so --no-jobs
-    // omits this block along with the cron module)
+    // Cron requires jobs, so --no-jobs omits this along with the cron module.
     if !no_cron && !no_jobs {
-        tasks.push_str(
-            r#"
-    if is_feature_enabled("CRON") {
-        info!("Cron Enabled");
-        supervisor.spawn("cron", cron::run(app_state.clone(), shutdown));
-    } else {
-        info!("Cron Disabled");
-    }
-"#,
+        main.push_str(
+            r"                supervisor.spawn_cron(|| cron::worker(app_state.clone()))?;
+",
         );
     }
 
-    tasks.push_str(
+    main.push_str(
         r"
-    supervisor.run().await
+                // Registers SIGTERM/SIGINT handling and owns the shutdown sequence.
+                supervisor.run().await
+            },
+        ))
 }
 ",
     );
-
-    tasks
+    main
 }
 
 fn generate_jobs_module() -> &'static str {
@@ -1366,7 +1314,7 @@ fn generate_cron_module(no_sessions: bool) -> String {
 mod cron {{
     use std::time::Duration;
 
-    use cja::cron::{{CancellationToken, CronRegistry, Worker}};
+    use cja::cron::{{CronRegistry, Worker}};
 
     use crate::AppState;
 
@@ -1387,9 +1335,8 @@ mod cron {{
 {prune}        Ok(registry)
     }}
 
-    pub async fn run(app_state: AppState, shutdown: CancellationToken) -> cja::Result<()> {{
-        Worker::new(app_state, build_registry()?).run(shutdown).await;
-        Ok(())
+    pub fn worker(app_state: AppState) -> cja::Result<Worker<AppState>> {{
+        Ok(Worker::new(app_state, build_registry()?))
     }}
 }}
 "#
@@ -1402,14 +1349,11 @@ fn generate_main_rs(no_cron: bool, no_jobs: bool, no_sessions: bool) -> String {
     // Add imports
     content.push_str(&generate_imports(no_sessions, no_jobs));
 
-    // Add app skeleton (AppState, main, setup_db_pool, routes, feature flag)
-    content.push_str(generate_app_skeleton());
+    // Add app skeleton (AppState, main via cja::run, setup_db_pool, routes)
+    content.push_str(&generate_app_skeleton(no_jobs, no_cron));
 
     // Add session handler
     content.push_str(generate_session_handler(no_sessions));
-
-    // Add run_application (supervised server/jobs/cron tasks)
-    content.push_str(&generate_run_application(no_jobs, no_cron));
 
     // Add jobs module if jobs are enabled
     if !no_jobs {
@@ -1447,6 +1391,17 @@ mod tests {
             assert!(!main_rs.contains("pg_advisory_lock"));
             assert!(!main_rs.contains("sqlx::query!")); // runtime SQL only: compiles without a DB
             assert!(!main_rs.contains("tokio::spawn")); // everything goes through the Supervisor
+            for gone in [
+                "is_feature_enabled",
+                "telemetry_handle",
+                "run_application",
+                "run_tasks",
+            ] {
+                assert!(
+                    !main_rs.contains(gone),
+                    "{gone} is replaced by cja::run: {no_cron}/{no_jobs}/{no_sessions}"
+                );
+            }
         }
     }
 
@@ -1481,38 +1436,38 @@ mod tests {
     #[test]
     fn full_featured_wiring_matches_current_api() {
         let main_rs = generate_main_rs(false, false, false);
-        assert!(main_rs.contains(r#"TracingConfig::new(env!("CARGO_CRATE_NAME")).version(env!("CARGO_PKG_VERSION")).init()?"#));
-        // Telemetry flushes on the error path too: everything fallible after
-        // `.init()?` lives in `run_tasks`, whose result is held across the flush.
-        let run = main_rs.find("let result = run_tasks().await;").unwrap();
-        let error = main_rs.find("application tasks failed").unwrap();
-        let flush = main_rs
-            .find("let flush = telemetry_handle.shutdown().await;")
+        assert!(main_rs.contains("cja::run("));
+        assert!(main_rs.contains(
+            r#"TracingConfig::new(env!("CARGO_CRATE_NAME")).version(env!("CARGO_PKG_VERSION"))"#
+        ));
+        // Everything fallible after telemetry init lives inside the closure,
+        // whose result `cja::run` holds across the flush.
+        let (_, closure) = main_rs
+            .split_once("|mut supervisor|")
+            .expect("generated main.rs boots through cja::run");
+        let spawn_server = closure.find("supervisor.spawn_server(").unwrap();
+        let spawn_jobs = closure.find("supervisor.spawn_jobs(").unwrap();
+        let spawn_cron = closure
+            .find("supervisor.spawn_cron(|| cron::worker(app_state.clone()))?;")
             .unwrap();
-        assert!(run < error && error < flush);
-        let (boot, tasks) = main_rs
-            .split_once("async fn run_tasks() -> cja::Result<()> {")
-            .expect("generated main.rs defines run_tasks");
-        let boot = boot
-            .split_once("async fn run_application() -> cja::Result<()> {")
-            .expect("generated main.rs defines run_application")
-            .1;
-        assert_eq!(
-            boot.matches("?;").count(),
-            2,
-            "only init and the successful flush may use `?` beside the telemetry handle: {boot}"
-        );
-        assert!(tasks.contains("    supervisor.run().await\n}"));
-        assert!(main_rs.contains("Supervisor::new(ShutdownBudget::from_env())"));
+        let run = closure.find("supervisor.run().await").unwrap();
+        assert!(spawn_server < spawn_jobs && spawn_jobs < spawn_cron && spawn_cron < run);
+        for gone in [
+            "telemetry_handle",
+            "application tasks failed",
+            "is_feature_enabled",
+        ] {
+            assert!(!main_rs.contains(gone), "{gone}");
+        }
         assert!(main_rs.contains("cja::build_info!().version"));
         assert!(main_rs.contains("cja::build_info!().git_sha"));
         assert!(main_rs.contains(".merge(cja::server::health_router::<AppState>())"));
-        assert!(main_rs.contains("cja::jobs::worker::job_worker("));
+        assert!(main_rs.contains("jobs::Jobs,"));
         assert!(main_rs.contains("cja::impl_job_registry!(crate::AppState, ExampleJob)"));
         assert!(main_rs.contains("impl Job<crate::AppState> for ExampleJob"));
         assert!(main_rs.contains("CronRegistry::new()"));
         assert!(main_rs.contains("fn build_registry() -> cja::Result<CronRegistry<AppState>>"));
-        assert!(main_rs.contains("Worker::new(app_state, build_registry()?)"));
+        assert!(main_rs.contains("Ok(Worker::new(app_state, build_registry()?))"));
         assert!(main_rs.contains("\"prune-sessions\""));
         assert!(!main_rs.contains("TODO"));
     }
