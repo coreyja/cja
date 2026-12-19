@@ -45,6 +45,7 @@ async fn setup(p: &PgPool) -> Router {
         demo: Demo::new(true, "3000").unwrap().into(),
         cookie_key: cja::server::cookies::CookieKey::from_env_or_generate().unwrap(),
         heartbeat_schedule: crate::heartbeat::schedule(&crate::heartbeat::cron_registry().unwrap()),
+        error_detail: false,
     })
     .unwrap()
 }
@@ -405,7 +406,10 @@ async fn lifecycle(p: PgPool) {
     let a = store::anonymous(&p).await.unwrap();
     let x = proof(&p, a).await;
     exec(&p, "UPDATE demo_sessions SET expires_at=now()").await;
-    assert_eq!(store::commit_signup(&p, a, x).await, Err(Failure::Stale));
+    assert!(matches!(
+        store::commit_signup(&p, a, x).await,
+        Err(Failure::Stale)
+    ));
     assert_eq!(count(&p, "SELECT count(*) FROM demo_users").await, 0);
     assert_eq!(request(&r, LoginStart::PATH, Some(a)).await.0, 401);
     let b = store::anonymous(&p).await.unwrap();
@@ -514,4 +518,17 @@ async fn sweep_preserves_live_accounts_and_pending_challenges(p: PgPool) {
     assert_eq!(challenge_fingerprint(&p, pending).await, Some(state));
     assert!(challenge_fingerprint(&p, timed_out).await.is_none());
     assert_eq!(count(&p, "SELECT count(*) FROM sessions").await, 1);
+}
+
+#[tokio::test]
+async fn internal_failure_is_opaque() {
+    let response = Failure::from(sqlx::Error::Protocol("synthetic cause".into())).into_response();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert_eq!(body, r#"{"error":"internal server error"}"#);
+    assert!(!body.contains("synthetic cause"));
 }

@@ -19,6 +19,7 @@ pub(crate) struct AppState {
     db: sqlx::PgPool,
     cookie_key: CookieKey,
     heartbeat_schedule: cja::cron::Schedule,
+    error_detail: bool,
 }
 
 impl AppState {
@@ -26,12 +27,14 @@ impl AppState {
         let database_url = std::env::var("DATABASE_URL").wrap_err("DATABASE_URL must be set")?;
         let db = cja_site::db::setup_db_pool(&database_url).await?;
         let cookie_key = CookieKey::from_env_or_generate()?;
+        let error_detail = cja::server::error::error_detail_from_env();
 
         Ok(Self {
             demo: std::sync::Arc::new(demo::Demo::from_env()?),
             db,
             cookie_key,
             heartbeat_schedule,
+            error_detail,
         })
     }
 }

@@ -1,7 +1,7 @@
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::response::Redirect;
 use axum::{Router, response::IntoResponse, routing::get};
+use cja::server::error::ServerError;
 use cja::server::routes::{RouterExt, TypedPath};
 use tower_http::services::ServeDir;
 
@@ -44,17 +44,14 @@ async fn landing(_: Landing) -> impl IntoResponse {
 async fn status(
     _: Status,
     State(app_state): State<AppState>,
-) -> Result<impl IntoResponse, StatusCode> {
+) -> Result<impl IntoResponse, ServerError> {
     let status = crate::heartbeat::status(
         &app_state.db,
         &app_state.heartbeat_schedule,
         cja::jiff::Timestamp::now(),
     )
     .await
-    .map_err(|error| {
-        tracing::error!(error = %format_args!("{error:#}"), "failed to load heartbeat status");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    .map_err(|e| ServerError::from(e).detail(app_state.error_detail))?;
 
     Ok(templates::status_page(&status))
 }

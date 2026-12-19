@@ -18,6 +18,10 @@ use cja::server::{
     cookies::Cookie,
     routes::{RouterExt, TypedPath},
 };
+use cja::{
+    color_eyre::{self, eyre::eyre},
+    server::error::ApiError,
+};
 use cja_passkey::{Passkeys, PublicKeyCredential, RegisterPublicKeyCredential, ResidentPolicy};
 use serde_json::json;
 use store::BrowserSession;
@@ -102,7 +106,7 @@ fn alias(id: Uuid) -> String {
     format!("CJA demo {}", &id.simple().to_string()[..12])
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 enum Failure {
     Busy,
     SessionsFull,
@@ -112,11 +116,11 @@ enum Failure {
     Bad,
     Large,
     Refused,
-    Internal,
+    Internal(color_eyre::Report),
 }
 impl From<sqlx::Error> for Failure {
-    fn from(_: sqlx::Error) -> Self {
-        Self::Internal
+    fn from(e: sqlx::Error) -> Self {
+        Self::Internal(e.into())
     }
 }
 impl From<cja_passkey::Error> for Failure {
@@ -125,31 +129,29 @@ impl From<cja_passkey::Error> for Failure {
         match e {
             Refused | DuplicateCredential => Self::Refused,
             InvalidName => Self::Bad,
-            _ => Self::Internal,
+            _ => Self::Internal(e.into()),
         }
     }
 }
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
-        let (status, code) = match self {
-            Self::Busy => (429, "busy"),
-            Self::AccountFull => (429, "account_full"),
-            Self::SessionsFull => (429, "sessions_full"),
-            Self::Stale => (401, "stale"),
-            Self::Forbidden => (403, "forbidden"),
-            Self::Bad => (400, "invalid"),
-            Self::Large => (413, "oversized"),
-            Self::Refused => (409, "refused"),
-            Self::Internal => (500, "internal"),
+        let busy = matches!(self, Self::Busy);
+        let (status, report) = match self {
+            Self::Busy => (StatusCode::TOO_MANY_REQUESTS, eyre!("busy")),
+            Self::AccountFull => (StatusCode::TOO_MANY_REQUESTS, eyre!("account_full")),
+            Self::SessionsFull => (StatusCode::TOO_MANY_REQUESTS, eyre!("sessions_full")),
+            Self::Stale => (StatusCode::UNAUTHORIZED, eyre!("stale")),
+            Self::Forbidden => (StatusCode::FORBIDDEN, eyre!("forbidden")),
+            Self::Bad => (StatusCode::BAD_REQUEST, eyre!("invalid")),
+            Self::Large => (StatusCode::PAYLOAD_TOO_LARGE, eyre!("oversized")),
+            Self::Refused => (StatusCode::CONFLICT, eyre!("refused")),
+            Self::Internal(report) => (StatusCode::INTERNAL_SERVER_ERROR, report),
         };
-        let mut r = Json(json!({"error":code})).into_response();
-        *r.status_mut() = StatusCode::from_u16(status).unwrap();
-        if status == 429 {
+        let mut r = ApiError::with_status(status, report).into_response();
+        if status == StatusCode::TOO_MANY_REQUESTS {
             r.headers_mut().insert(
                 RETRY_AFTER,
-                if self == Self::Busy { "60" } else { "300" }
-                    .parse()
-                    .unwrap(),
+                if busy { "60" } else { "300" }.parse().unwrap(),
             );
         }
         r
