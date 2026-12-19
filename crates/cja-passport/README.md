@@ -16,11 +16,26 @@ The routes are fixed:
 - `GET /auth/native/start?redirect_uri=scheme://callback` — starts iOS OIDC
 - `POST /auth/native/exchange` with `{"code":"..."}` — exchanges one handoff code
 
-Run `cja::db::run_migrations(&pool)` and then
-`cja_passport::run_migrations(&pool)` at boot, followed by app migrations with
-`set_ignore_missing(true)`. Schedule `prune_auth_artifacts(&pool)` alongside
-`cja::server::session::prune`; each request enforces attempt and handoff
-expiration independently of the scheduled cleanup.
+At boot, build the pool yourself against a **direct** (non-pooler) endpoint,
+run `cja_passport::run_migrations(&pool)` (it runs cja core, then passport),
+then run `cja::db::migrate_all(&pool, &sqlx::migrate!())` for the app set.
+App migrations may reference passport tables (for example an FK to
+`passport_users`), so passport's tables must exist first.
+`cja::db::connect_and_migrate` is for apps without passport — it migrates the
+app set before anything else could run.
+
+```rust,ignore
+let pool = sqlx::postgres::PgPoolOptions::new()
+    .max_connections(5)
+    .connect(&url) // a direct endpoint, not a transaction-mode pooler
+    .await?;
+cja_passport::run_migrations(&pool).await?;
+cja::db::migrate_all(&pool, &sqlx::migrate!()).await?;
+```
+
+Schedule `prune_auth_artifacts(&pool)` alongside `cja::server::session::prune`;
+each request enforces attempt and handoff expiration independently of the
+scheduled cleanup.
 
 Load the confidential client secret from setec at runtime in the app with
 `SecretStore::load`, obtain a `Secret<String>`, call `.watch()`, and pass its
@@ -104,9 +119,10 @@ and later bearer refresh contact the IdP through the selected transport.
    with the root `passport_router`, and the old `CurrentUser` /
    `OptionalUser` imports with cja-passport's equivalents.
 2. Remove passkey assets, JavaScript, registration and challenge routes, and
-   passkey migrations from the consuming app. Run core migrations then passport
-   migrations. Remove per-app sign-in-link and shared-token routes as each app
-   migrates.
+   passkey migrations from the consuming app. Run
+   `cja_passport::run_migrations(&pool)` (core, then passport), then
+   `cja::db::migrate_all(&pool, &sqlx::migrate!())` for the app set. Remove
+   per-app sign-in-link and shared-token routes as each app migrates.
 3. Explicitly map legacy local users to `(issuer, subject)` after verifying
    the Tailscale user ID. Do not infer this mapping from email.
 4. Change native clients to the backend handoff above. Use a stable cookie key

@@ -10,7 +10,7 @@ use std::time::Duration;
 const INIT_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// The new scaffold contract: `migrations/` holds the app's own migrations
-/// only. cja's framework migrations run at boot via `cja::db::run_migrations`,
+/// only. cja's framework migrations run at boot via `cja::db::connect_and_migrate`,
 /// so no cja `.sql` files are ever copied into an initialized project. The
 /// entry list must be exactly `[".gitkeep"]` — an empty dir would pass a
 /// per-entry check vacuously.
@@ -67,7 +67,7 @@ edition = "2021"
     temp.child("migrations").assert(predicate::path::is_dir());
     temp.child("build.rs").assert(predicate::path::exists());
 
-    // Framework migrations run at boot via cja::db::run_migrations — the
+    // Framework migrations run at boot via cja::db::connect_and_migrate — the
     // generated migrations/ dir holds only .gitkeep.
     assert_migrations_hold_only_gitkeep(temp.child("migrations").path());
 
@@ -160,7 +160,7 @@ edition = "2021"
         .assert()
         .success();
 
-    // Framework migrations run at boot via cja::db::run_migrations — no cja
+    // Framework migrations run at boot via cja::db::connect_and_migrate — no cja
     // .sql files, with or without jobs.
     assert_migrations_hold_only_gitkeep(temp.child("migrations").path());
 
@@ -194,7 +194,7 @@ edition = "2021"
         .assert()
         .success();
 
-    // Framework migrations run at boot via cja::db::run_migrations — no cja
+    // Framework migrations run at boot via cja::db::connect_and_migrate — no cja
     // .sql files, with or without cron.
     assert_migrations_hold_only_gitkeep(temp.child("migrations").path());
 
@@ -228,7 +228,7 @@ edition = "2021"
         .assert()
         .success();
 
-    // Framework migrations run at boot via cja::db::run_migrations — no cja
+    // Framework migrations run at boot via cja::db::connect_and_migrate — no cja
     // .sql files, with or without sessions.
     assert_migrations_hold_only_gitkeep(temp.child("migrations").path());
 
@@ -510,7 +510,7 @@ edition = "2021"
         .assert(predicate::path::exists());
 
     // And no cja migration copies are added (framework migrations run at
-    // boot via cja::db::run_migrations)
+    // boot via cja::db::connect_and_migrate)
     let entries = fs::read_dir(temp.child("migrations").path()).unwrap();
     let names: Vec<String> = entries
         .map(|e| e.unwrap().file_name().into_string().unwrap())

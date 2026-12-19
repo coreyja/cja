@@ -167,19 +167,21 @@ impl AppState for StatelessState {
 
 ### 2. Set Up the Database
 
-With the default `postgres` feature, set `DATABASE_URL` and run migrations on startup:
+With the default `postgres` feature, set `DATABASE_URL` and connect and migrate on startup:
 
 ```rust
-let pool = sqlx::postgres::PgPoolOptions::new()
-    .max_connections(5)
-    .connect(&std::env::var("DATABASE_URL")?)
-    .await?;
-
-// Run CJA's built-in migrations (jobs, crons, cron_pauses, sessions, dead_letter_jobs)
-cja::db::run_migrations(&pool).await?;
+// Connects, then applies CJA's built-in migrations (jobs, crons, cron_pauses,
+// sessions, dead_letter_jobs) and your app's own as one merged set, under a
+// boot advisory lock.
+let pool = cja::db::connect_and_migrate(
+    &std::env::var("DATABASE_URL")?,
+    &sqlx::migrate!(),
+)
+.await?;
 ```
 
-**Note:** `run_migrations()` uses SQLx's built-in advisory locking — do NOT wrap it with additional `pg_advisory_lock` calls.
+Apps with no migrations of their own can use `cja::db::run_migrations(&pool)`.
+Don't hand-roll the lock; see [Migrations](#migrations).
 
 ### 3. Wire Up `main()`
 
@@ -590,29 +592,42 @@ PreEscaped(r#"<svg>...</svg>"#.to_string())
 
 ## Migrations
 
-CJA ships migrations for its core tables (jobs, crons, cron_pauses, sessions, dead_letter_jobs). Two approaches:
+CJA ships migrations for its core tables (jobs, crons, cron_pauses, sessions, dead_letter_jobs).
 
-### Recommended: `cja::db::run_migrations()`
+### Recommended: `cja::db::connect_and_migrate()` / `migrate_all()`
+
+```rust
+let pool = cja::db::connect_and_migrate(&database_url, &sqlx::migrate!()).await?;
+// or, with a pool you already own:
+cja::db::migrate_all(&pool, &sqlx::migrate!()).await?;
+```
+
+This merges cja's migrations with your app's into one ordered set (identical
+vendored copies are deduplicated, conflicting ones rejected), validates applied
+checksums, and runs them on one pinned connection under a boot advisory lock
+that is safe for concurrent boots and for `CREATE INDEX CONCURRENTLY`
+migrations. Point it at a direct Postgres endpoint, not a transaction-mode
+pooler.
+
+For `#[sqlx::test]`, declare `cja::combined_migrator!();` in your lib crate and
+use `#[sqlx::test(migrator = "crate::MIGRATOR")]` (see `cja::testing`).
+
+### Framework-only apps: `cja::db::run_migrations()`
 
 ```rust
 cja::db::run_migrations(&pool).await?;
 ```
 
-This runs the framework's migrations using SQLx's built-in advisory locking. Do NOT wrap with additional `pg_advisory_lock` calls.
+Runs only the framework's migrations using SQLx's built-in advisory locking.
+Do not add your own migrations on top of it; use `migrate_all` instead.
 
-### Alternative: Copy Migrations
+### Legacy: copied migrations
 
-If your app keeps its own copies of cja's migration files (in its `migrations/`
-directory), keep them in sync with the framework when upgrading CJA. The
-`cja sync-migrations` CLI command copies the real files from the cja version
-you have locked in your lockfile:
-
-```bash
-cja sync-migrations
-```
-
-Both migrators share the `_sqlx_migrations` table; if you also run your own
-migrations, see the "App migrations" section of the `cja::db` module docs.
+Apps that still keep copies of cja's migration files (in their own
+`migrations/`) can keep syncing them with `cja sync-migrations` until they move
+to the combined migrator (DEV-1354). See the [migrations
+guide](https://github.com/coreyja/cja/blob/main/docs/migrations.md) for adopting
+`connect_and_migrate` and rewriting renumbered or hand-merged copies.
 
 ## Tracing & Observability
 

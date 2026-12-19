@@ -44,7 +44,6 @@ crates/
   cja-build/        — Compile-time static hashing, type checking, and bundling
   cja.app/          — Example application (canonical usage reference)
   cli/              — `cja` CLI tool (project scaffolding)
-migrations/         — Partial, best-effort copy of crates/cja/migrations/ (see Migration Locations)
 ```
 
 ### Module Tree (`crates/cja/src/`)
@@ -53,7 +52,7 @@ migrations/         — Partial, best-effort copy of crates/cja/migrations/ (see
 lib.rs             — Re-exports (uuid, color_eyre, maud, jiff; sqlx and jiff_sqlx with postgres)
 app_state.rs       — AppState trait
 setup.rs           — tracing initialization (stdout + Eyes + optional PostHog OTLP)
-db.rs              — With postgres: run_migrations() via sqlx::migrate!("./migrations")
+db.rs              — With postgres: run_migrations() (framework-only apps); combined_migrator() and the combined_migrator! test macro; migrate_all()/connect_and_migrate() run the merged cja+app set under the boot advisory lock
 tasks.rs           — Supervisor, ShutdownBudget, NamedTask, wait_for_first_error
 jobs/
   mod.rs           — Job trait, enqueue logic, constants (DEFAULT_MAX_RETRIES, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_RECLAIM_WINDOW)
@@ -432,15 +431,21 @@ suspension, failure classification, and the enqueue/wake contract.
 
 ## Migration Locations
 
-Three copies of migrations exist in the repository, but only one is authoritative:
+Two migration directories exist in the repository:
 
 | Location | Purpose | Used by |
 |----------|---------|---------|
-| `crates/cja/migrations/` | **Source of truth** | `cja::db::run_migrations()` via `sqlx::migrate!("./migrations")` |
-| `migrations/` (root) | Partial, best-effort copy (2 of 8 files) — do not rely on it being complete; it fails on a fresh database under `sqlx migrate run` | nothing |
-| `crates/cja.app/migrations/` | Partial, best-effort copy | `sqlx::migrate!()` in `cja.app/src/main.rs` |
+| `crates/cja/migrations/` | **Source of truth** for the framework schema | embedded via `sqlx::migrate!("./migrations")` by `cja::db::combined_migrator` / `run_migrations` |
+| `crates/cja.app/migrations/` | The example app's OWN migrations only | `sqlx::migrate!()` in `cja_site` |
 
-CLI-generated apps carry no copies: they call `cja::db::run_migrations()` at boot. The `sqlx::migrate!("./migrations")` macro in `db.rs` resolves the path relative to the crate's `Cargo.toml`, i.e., `crates/cja/migrations/`. The `sqlx::migrate!()` call (no path argument) in `cja.app` similarly resolves to `crates/cja.app/migrations/`.
+`cja::db::combined_migrator` merges cja's embedded set with an app's: grouped by
+version, one forward and one down per side, identical copies deduplicated
+(equal checksums), differing copies and unpaired downs rejected before any
+database contact, `ignore_missing` on for sibling rows. `migrate_all` /
+`connect_and_migrate` additionally validate applied checksums up front and run
+the merged set on one pinned connection under the boot advisory lock
+(`MIGRATION_LOCK_ID`, try-lock polling). CLI-generated apps and cja.app both
+call `cja::db::connect_and_migrate`. See [the migrations guide](migrations.md).
 
 Product events are declared through `cja::product_event!`. This explicit boundary
 keeps operational tracing events out of the PostHog capture API. Only declared

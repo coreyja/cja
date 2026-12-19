@@ -158,9 +158,11 @@ cja-llm = { path = "../crates/cja-llm", features = ["durable"] }
 # rig-agent = { version = "=0.45.0", default-features = false, features = ["derive"] }
 ```
 
-At boot: build the engine, store it in your `AppState`, run the migrations
-**after** `cja::db::run_migrations`, and register `AdvanceRunJob` — the
-plain struct, no type parameter:
+At boot: build the engine, store it in your `AppState`, run
+`cja_llm::durable::run_migrations(&pool)` **before**
+`cja::db::migrate_all(&pool, &sqlx::migrate!())` (app migrations may
+reference `agent_runs`, so cja-llm's tables must exist first), and register
+`AdvanceRunJob` — the plain struct, no type parameter:
 
 ```rust,no_run
 use cja_llm::durable::{AdvanceRunJob, AgentKind, Ask, Durable, RunLimits};

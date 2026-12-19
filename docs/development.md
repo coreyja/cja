@@ -143,11 +143,21 @@ sqlx migrate add MyMigrationName
 ```
 
 `crates/cja/migrations/` is the source of truth (already where `sqlx migrate add`
-created the file). The `migrations/` dir at the workspace root and
-`crates/cja.app/migrations/` are partial, best-effort convenience copies — do
-not rely on them being complete. CLI-generated apps carry no copies at all:
-they call `cja::db::run_migrations` at boot, so a new framework migration
-reaches them on their next `cargo update`/deploy.
+created the file). Apps get it through `cja::db::connect_and_migrate` /
+`migrate_all` (boot) and `cja::combined_migrator!` (for `#[sqlx::test]`), which
+merge cja's set with the app's own; a new framework migration reaches them on
+their next `cargo update`/deploy. `crates/cja.app/migrations/` holds only the
+example app's own migrations. See [the migrations guide](migrations.md).
+
+The `cargo sqlx prepare` database must carry the merged schema. Until DEV-1353
+ships `cja migrate run`, use a fresh disposable database, as
+`.github/workflows/sqlx-check.yml` does:
+
+```bash
+(cd crates/cja && cargo sqlx migrate run)
+(cd crates/cja.app && cargo sqlx migrate run --ignore-missing)
+(cd crates/cja-passport && cargo sqlx migrate run --ignore-missing)
+```
 
 See [Architecture: Migration Locations](architecture.md#migration-locations) for details.
 
