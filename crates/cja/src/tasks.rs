@@ -187,34 +187,34 @@ impl ShutdownBudget {
 /// every task is meant to run for the life of the process; its peers are
 /// still drained first.
 ///
-/// ```ignore
-/// let mut supervisor = cja::tasks::Supervisor::new(ShutdownBudget::from_env())?;
-/// let shutdown = supervisor.shutdown_token();
+/// Most apps get a supervisor from [`cja::run`](crate::run) and use the
+/// `spawn_*` helpers, which honor `SERVER_DISABLED`, `JOBS_DISABLED` and
+/// `CRON_DISABLED`:
 ///
-/// supervisor.spawn(
-///     "server",
-///     cja::server::run_server_until(routes(app_state.clone()), shutdown.clone().cancelled_owned()),
-/// );
-/// supervisor.spawn(
-///     "jobs",
-///     cja::jobs::worker::job_worker(
+/// ```ignore
+/// cja::run(TracingConfig::new("my-app"), |mut supervisor| async move {
+///     let app_state = AppState::from_env().await?;
+///     supervisor.spawn_server(|| Ok(routes(app_state.clone())))?;
+///     supervisor.spawn_jobs(
 ///         app_state.clone(),
 ///         Jobs,
 ///         Duration::from_secs(60),
 ///         cja::jobs::DEFAULT_MAX_RETRIES,
-///         shutdown.clone(),
-///         Default::default(),
-///     ),
-/// );
-///
-/// supervisor.run().await
+///     );
+///     supervisor.run().await
+/// })
+/// .await
 /// ```
+///
+/// Anything else goes through [`Supervisor::spawn`] with
+/// [`Supervisor::shutdown_token`].
 pub struct Supervisor {
     tasks: JoinSet<crate::Result<()>>,
     names: HashMap<Id, &'static str>,
     shutdown: CancellationToken,
     budget: ShutdownBudget,
     signals: ShutdownSignals,
+    flags: fn(&str) -> bool,
 }
 
 impl Supervisor {
@@ -232,7 +232,15 @@ impl Supervisor {
             shutdown: CancellationToken::new(),
             budget,
             signals: ShutdownSignals::register()?,
+            flags: crate::boot::feature_enabled,
         })
+    }
+
+    /// Replace the feature-flag reader so tests need not touch process env.
+    #[cfg(test)]
+    pub(crate) fn with_flags(mut self, flags: fn(&str) -> bool) -> Self {
+        self.flags = flags;
+        self
     }
 
     /// The token every supervised task should watch. Cancelled once, when
@@ -254,6 +262,159 @@ impl Supervisor {
     {
         let handle = self.tasks.spawn(future);
         self.names.insert(handle.id(), name);
+    }
+
+    /// Spawn the HTTP server unless `SERVER_DISABLED=true`. `build` runs only
+    /// when the server is enabled, so a disabled role never builds the router.
+    ///
+    /// Returns `Ok(true)` if spawned, `Ok(false)` if skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from `build`; nothing is spawned.
+    pub fn spawn_server<A, F>(&mut self, build: F) -> crate::Result<bool>
+    where
+        F: FnOnce() -> crate::Result<A>,
+        A: Into<crate::server::App>,
+    {
+        if !(self.flags)("SERVER") {
+            tracing::info!("Server Disabled");
+            return Ok(false);
+        }
+        tracing::info!("Server Enabled");
+        let app: crate::server::App = build()?.into();
+        let shutdown = self.shutdown.clone();
+        self.spawn(
+            "server",
+            crate::server::run_server_until(app, shutdown.cancelled_owned()),
+        );
+        Ok(true)
+    }
+
+    /// Spawn the job worker unless `JOBS_DISABLED=true`. The worker's
+    /// `shutdown_drain_timeout` is this supervisor's [`ShutdownBudget::job_drain`].
+    ///
+    /// Returns `true` if spawned, `false` if skipped.
+    #[cfg(feature = "jobs")]
+    pub fn spawn_jobs<AS, J>(
+        &mut self,
+        app_state: AS,
+        registry: J,
+        poll_interval: Duration,
+        max_retries: i32,
+    ) -> bool
+    where
+        AS: crate::app_state::AppState,
+        J: crate::jobs::registry::JobRegistry<AS> + Send + Sync + 'static,
+    {
+        let config = crate::jobs::worker::JobWorkerConfig {
+            shutdown_drain_timeout: self.budget.job_drain,
+            ..Default::default()
+        };
+        self.spawn_jobs_with_config(app_state, registry, poll_interval, max_retries, config)
+    }
+
+    /// Like [`Supervisor::spawn_jobs`], with a caller-controlled
+    /// [`JobWorkerConfig`](crate::jobs::worker::JobWorkerConfig).
+    ///
+    /// `config.shutdown_drain_timeout` must match `self.budget().job_drain`:
+    /// a longer drain outlives the supervisor's deadline and the worker is
+    /// aborted before it releases its lock.
+    #[cfg(feature = "jobs")]
+    pub fn spawn_jobs_with_config<AS, J>(
+        &mut self,
+        app_state: AS,
+        registry: J,
+        poll_interval: Duration,
+        max_retries: i32,
+        config: crate::jobs::worker::JobWorkerConfig,
+    ) -> bool
+    where
+        AS: crate::app_state::AppState,
+        J: crate::jobs::registry::JobRegistry<AS> + Send + Sync + 'static,
+    {
+        if !(self.flags)("JOBS") {
+            tracing::info!("Jobs Disabled");
+            return false;
+        }
+        tracing::info!("Jobs Enabled");
+        self.spawn(
+            "jobs",
+            crate::jobs::worker::job_worker(
+                app_state,
+                registry,
+                poll_interval,
+                max_retries,
+                self.shutdown.clone(),
+                config,
+            ),
+        );
+        true
+    }
+
+    /// Spawn the cron worker unless `CRON_DISABLED=true`. `build` runs only
+    /// when cron is enabled, so a disabled role skips fallible registry
+    /// construction.
+    ///
+    /// Returns `Ok(true)` if spawned, `Ok(false)` if skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from `build`; nothing is spawned.
+    #[cfg(feature = "cron")]
+    pub fn spawn_cron<AS, F>(&mut self, build: F) -> crate::Result<bool>
+    where
+        AS: crate::app_state::AppState,
+        F: FnOnce() -> crate::Result<crate::cron::Worker<AS>>,
+    {
+        if !(self.flags)("CRON") {
+            tracing::info!("Cron Disabled");
+            return Ok(false);
+        }
+        tracing::info!("Cron Enabled");
+        let worker = build()?;
+        let token = self.shutdown.clone();
+        self.spawn("cron", async move {
+            worker.run(token).await;
+            Ok(())
+        });
+        Ok(true)
+    }
+
+    /// Spawn a cancellable periodic task. The first tick fires immediately,
+    /// missed ticks are skipped (no burst replay), an `Err` from `task` is
+    /// logged with `task = name` and the loop continues, and shutdown ends
+    /// the loop cleanly.
+    ///
+    /// Not gated by a feature flag: callers gate it on another helper's
+    /// return value. Because the first tick is immediate, a destructive or
+    /// bursty task runs seconds after every deploy; guard it or delay it
+    /// inside `task`. A panic is not caught: the task ends and the supervisor
+    /// fails the process, draining its peers.
+    pub fn spawn_periodic<F, Fut>(&mut self, name: &'static str, every: Duration, mut task: F)
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = crate::Result<()>> + Send + 'static,
+    {
+        let shutdown = self.shutdown.clone();
+        self.spawn(name, async move {
+            let mut timer = tokio::time::interval(every);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => return Ok(()),
+                    _ = timer.tick() => {
+                        if let Err(error) = task().await {
+                            tracing::error!(
+                                task = name,
+                                error = %format!("{error:#}"),
+                                "Periodic task failed; continuing"
+                            );
+                        }
+                    }
+                }
+            }
+        });
     }
 
     /// Run until a shutdown signal or a task exit, then stop everything
@@ -489,6 +650,379 @@ mod tests {
                 "{mode}: surviving workers must get the chance to release their locks"
             );
         }
+    }
+
+    fn counter() -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::new(std::sync::atomic::AtomicUsize::new(0))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_first_tick_fires_immediately() {
+        let mut supervisor = Supervisor::new(BUDGET).unwrap();
+        let ticks = counter();
+        let seen = ticks.clone();
+        supervisor.spawn_periodic("tick", Duration::from_secs(10), move || {
+            let seen = seen.clone();
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(ticks.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(ticks.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_skips_missed_ticks_instead_of_replaying_them() {
+        let mut supervisor = Supervisor::new(BUDGET).unwrap();
+        let calls = counter();
+        let seen = calls.clone();
+        supervisor.spawn_periodic("slow", Duration::from_secs(10), move || {
+            let call = seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if call == 0 {
+                    // Misses the ticks due at 10s, 20s and 30s.
+                    tokio::time::sleep(Duration::from_secs(35)).await;
+                }
+                Ok(())
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(36)).await;
+        // First call, plus at most one overdue tick delivered at once. A
+        // burst replay would have run the three missed ticks as well.
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_errors_are_logged_and_the_loop_continues() {
+        let mut supervisor = Supervisor::new(BUDGET).unwrap();
+        let calls = counter();
+        let seen = calls.clone();
+        supervisor.spawn_periodic("flaky", Duration::from_secs(10), move || {
+            let call = seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if call < 3 {
+                    Err(eyre!("attempt {call} failed"))
+                } else {
+                    Ok(())
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        // Ticks at 0, 10, 20 fail; 30 and 40 succeed.
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        let result = supervisor.run_until(async { "SIGTERM" }).await;
+        assert!(
+            result.is_ok(),
+            "task errors never end the process: {result:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_stops_on_shutdown_and_ticks_no_more() {
+        let mut supervisor = Supervisor::new(BUDGET).unwrap();
+        let shutdown = supervisor.shutdown_token();
+        let ticks = counter();
+        let seen = ticks.clone();
+        supervisor.spawn_periodic("tick", Duration::from_secs(10), move || {
+            let seen = seen.clone();
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+        // Observe the first tick, then sit idle inside the interval.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(ticks.load(Ordering::SeqCst), 1);
+
+        let started = tokio::time::Instant::now();
+        let result = supervisor.run_until(async { "SIGTERM" }).await;
+
+        assert!(result.is_ok(), "cancellation is a clean exit: {result:?}");
+        assert!(started.elapsed() < BUDGET.deadline());
+        assert!(shutdown.is_cancelled());
+        tokio::time::sleep(Duration::from_hours(1)).await;
+        assert_eq!(ticks.load(Ordering::SeqCst), 1, "no ticks after cancel");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_panic_fails_the_process_and_drains_peers() {
+        let mut supervisor = Supervisor::new(BUDGET).unwrap();
+        let peer = spawn_cooperative(&mut supervisor, "jobs");
+        supervisor.spawn_periodic("boom", Duration::from_secs(10), || async {
+            panic!("periodic blew up");
+        });
+        let error = supervisor
+            .run_until(std::future::pending())
+            .await
+            .expect_err("a panicking periodic task fails the process");
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("'boom'"), "{rendered}");
+        assert!(rendered.contains("periodic blew up"), "{rendered}");
+        assert!(peer.load(Ordering::SeqCst));
+    }
+
+    /// An `AppState` over a pool that is never queried.
+    #[cfg(feature = "jobs")]
+    #[derive(Clone)]
+    struct StubState {
+        db: sqlx::PgPool,
+        cookie_key: crate::server::cookies::CookieKey,
+    }
+
+    #[cfg(feature = "jobs")]
+    impl StubState {
+        fn new(db: sqlx::PgPool) -> Self {
+            Self {
+                db,
+                cookie_key: crate::server::cookies::CookieKey::generate(),
+            }
+        }
+
+        fn unconnected() -> Self {
+            Self::new(sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/unused").unwrap())
+        }
+    }
+
+    #[cfg(feature = "jobs")]
+    impl crate::app_state::AppState for StubState {
+        fn version(&self) -> &'static str {
+            "test"
+        }
+
+        fn db(&self) -> &sqlx::PgPool {
+            &self.db
+        }
+
+        fn cookie_key(&self) -> &crate::server::cookies::CookieKey {
+            &self.cookie_key
+        }
+    }
+
+    #[cfg(feature = "jobs")]
+    static DRAIN_JOB_STARTED: AtomicBool = AtomicBool::new(false);
+    #[cfg(feature = "jobs")]
+    static DRAIN_JOB_DROPPED: AtomicBool = AtomicBool::new(false);
+
+    /// Announces it started, then ignores cancellation for far longer than
+    /// any drain, flipping a flag if its future is dropped.
+    #[cfg(feature = "jobs")]
+    #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+    struct StubbornJob;
+
+    #[cfg(feature = "jobs")]
+    #[async_trait::async_trait]
+    impl crate::jobs::Job<StubState> for StubbornJob {
+        const NAME: &'static str = "StubbornJob";
+
+        async fn run(&self, _app_state: StubState) -> crate::Result<()> {
+            struct OnDrop;
+            impl Drop for OnDrop {
+                fn drop(&mut self) {
+                    DRAIN_JOB_DROPPED.store(true, Ordering::SeqCst);
+                }
+            }
+            let _guard = OnDrop;
+            DRAIN_JOB_STARTED.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "jobs")]
+    crate::impl_job_registry!(StubState, StubbornJob);
+
+    #[cfg(feature = "jobs")]
+    struct EmptyJobs;
+
+    #[cfg(feature = "jobs")]
+    #[async_trait::async_trait]
+    impl crate::jobs::registry::JobRegistry<StubState> for EmptyJobs {
+        async fn run_job(
+            &self,
+            _job: &crate::jobs::worker::JobFromDB,
+            _app_state: StubState,
+            _cancellation_token: crate::jobs::CancellationToken,
+            _slot: crate::jobs::worker::ConcurrencySlot,
+        ) -> crate::Result<()> {
+            Ok(())
+        }
+
+        fn job_names() -> &'static [&'static str] {
+            &[]
+        }
+
+        fn max_runtime(&self, _name: &str) -> Duration {
+            crate::jobs::DEFAULT_MAX_RUNTIME
+        }
+
+        fn concurrency(&self, _name: &str) -> crate::jobs::Concurrency {
+            crate::jobs::Concurrency::Unlimited
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_server_skips_the_builder_and_spawns_nothing() {
+        let mut supervisor = Supervisor::new(BUDGET)
+            .unwrap()
+            .with_flags(|feature| feature != "SERVER");
+        let spawned = supervisor
+            .spawn_server(|| -> crate::Result<axum::Router> {
+                unreachable!("a disabled server never builds its router")
+            })
+            .unwrap();
+        assert!(!spawned);
+        assert!(supervisor.tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn enabled_server_propagates_builder_errors_without_spawning() {
+        let mut supervisor = Supervisor::new(BUDGET).unwrap().with_flags(|_| true);
+        let error = supervisor
+            .spawn_server(|| -> crate::Result<axum::Router> { Err(eyre!("assets missing")) })
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("assets missing"));
+        assert!(supervisor.tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn enabled_server_spawns_a_named_task() {
+        let mut supervisor = Supervisor::new(BUDGET).unwrap().with_flags(|_| true);
+        let spawned = supervisor.spawn_server(|| Ok(axum::Router::new())).unwrap();
+        assert!(spawned);
+        assert_eq!(supervisor.tasks.len(), 1);
+        assert_eq!(
+            supervisor.names.values().copied().collect::<Vec<_>>(),
+            ["server"]
+        );
+        // Dropping the supervisor aborts the task before it binds a port.
+        drop(supervisor);
+    }
+
+    #[cfg(feature = "jobs")]
+    #[tokio::test]
+    async fn disabled_jobs_spawn_nothing() {
+        let mut supervisor = Supervisor::new(BUDGET)
+            .unwrap()
+            .with_flags(|feature| feature != "JOBS");
+        let spawned = supervisor.spawn_jobs(
+            StubState::unconnected(),
+            EmptyJobs,
+            Duration::from_secs(1),
+            crate::jobs::DEFAULT_MAX_RETRIES,
+        );
+        assert!(!spawned);
+        assert!(supervisor.tasks.is_empty());
+    }
+
+    #[cfg(feature = "cron")]
+    #[tokio::test]
+    async fn disabled_cron_skips_the_builder_and_spawns_nothing() {
+        let mut supervisor = Supervisor::new(BUDGET)
+            .unwrap()
+            .with_flags(|feature| feature != "CRON");
+        let spawned = supervisor
+            .spawn_cron::<StubState, _>(|| unreachable!("a disabled cron never builds"))
+            .unwrap();
+        assert!(!spawned);
+        assert!(supervisor.tasks.is_empty());
+    }
+
+    #[cfg(feature = "cron")]
+    #[tokio::test]
+    async fn enabled_cron_propagates_builder_errors_without_spawning() {
+        let mut supervisor = Supervisor::new(BUDGET).unwrap().with_flags(|_| true);
+        let error = supervisor
+            .spawn_cron::<StubState, _>(|| Err(eyre!("bad cron expression")))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("bad cron expression"));
+        assert!(supervisor.tasks.is_empty());
+    }
+
+    #[cfg(feature = "cron")]
+    #[sqlx::test]
+    async fn enabled_cron_spawns_a_named_task(db: sqlx::PgPool) {
+        let mut supervisor = Supervisor::new(BUDGET).unwrap().with_flags(|_| true);
+        let spawned = supervisor
+            .spawn_cron(|| {
+                Ok(crate::cron::Worker::new(
+                    StubState::new(db),
+                    crate::cron::CronRegistry::new(),
+                ))
+            })
+            .unwrap();
+        assert!(spawned);
+        assert_eq!(
+            supervisor.names.values().copied().collect::<Vec<_>>(),
+            ["cron"]
+        );
+        let result = supervisor.run_until(async { "SIGTERM" }).await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// The jobs helper hands the worker the supervisor's own `job_drain`, not
+    /// the env default (1 second): a stubborn job is dropped, and its lock
+    /// released uncharged, only after roughly the custom drain.
+    #[cfg(feature = "jobs")]
+    #[sqlx::test]
+    async fn spawn_jobs_uses_the_supervisors_job_drain(db: sqlx::PgPool) {
+        use crate::jobs::Job as _;
+
+        let budget = ShutdownBudget {
+            job_drain: Duration::from_secs(3),
+            exit_grace: Duration::from_secs(5),
+        };
+        let state = StubState::new(db.clone());
+        StubbornJob
+            .enqueue(state.clone(), "drain-wiring".to_owned(), None)
+            .await
+            .unwrap();
+
+        let mut supervisor = Supervisor::new(budget).unwrap().with_flags(|_| true);
+        assert!(supervisor.spawn_jobs(
+            state,
+            Jobs,
+            Duration::from_millis(10),
+            crate::jobs::DEFAULT_MAX_RETRIES,
+        ));
+        assert_eq!(
+            supervisor.names.values().copied().collect::<Vec<_>>(),
+            ["jobs"]
+        );
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !DRAIN_JOB_STARTED.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the job body never started");
+
+        let started = std::time::Instant::now();
+        let result = supervisor.run_until(async { "SIGTERM" }).await;
+        let elapsed = started.elapsed();
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            elapsed >= Duration::from_millis(2500),
+            "job dropped after {elapsed:?}; the 3s supervisor drain was not wired in"
+        );
+        assert!(elapsed < budget.deadline(), "drained in {elapsed:?}");
+        assert!(
+            DRAIN_JOB_DROPPED.load(Ordering::SeqCst),
+            "job must be dropped"
+        );
+
+        let (locked_by, error_count): (Option<String>, i32) =
+            sqlx::query_as("SELECT locked_by, error_count FROM jobs WHERE name = $1")
+                .bind(StubbornJob::NAME)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert!(locked_by.is_none(), "the dropped job's lock is released");
+        assert_eq!(error_count, 0, "a drain release is uncharged");
     }
 
     #[tokio::test]

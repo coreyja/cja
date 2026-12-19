@@ -84,89 +84,70 @@
 //!
 //! ### 3. Wire Up `main()`
 //!
+//! [`run`] initializes telemetry, creates the [`tasks::Supervisor`], and flushes
+//! telemetry on every exit path, boot failures included. The `spawn_*` helpers
+//! honor `SERVER_DISABLED`, `JOBS_DISABLED` and `CRON_DISABLED`.
+//!
 //! ```rust,ignore
-//! use cja::setup::setup_tracing;
-//! use cja::tasks::{ShutdownBudget, Supervisor};
+//! use cja::setup::TracingConfig;
 //!
 //! fn main() -> cja::Result<()> {
 //!     tokio::runtime::Builder::new_multi_thread()
 //!         .enable_all()
 //!         .build()?
-//!         .block_on(run())
-//! }
+//!         .block_on(cja::run(
+//!             TracingConfig::new("my-app").version(env!("CARGO_PKG_VERSION")),
+//!             |mut supervisor| async move {
+//!                 let app_state = MyAppState { /* ... */ };
 //!
-//! async fn run() -> cja::Result<()> {
-//!     // Flushes Eyes and PostHog when shutdown() is called below
-//!     let telemetry = setup_tracing("my-app")?;
-//!     let result = run_tasks().await;
-//!     if let Err(error) = &result {
-//!         tracing::error!(error = %format_args!("{error:#}"), "application tasks failed");
-//!     }
-//!     let flush = telemetry.shutdown().await;
-//!     if result.is_ok() { flush?; }
-//!     result
-//! }
+//!                 // HTTP server: the builder runs only when the server is enabled
+//!                 supervisor.spawn_server(|| Ok(routes(app_state.clone())))?;
 //!
-//! // For platform-specific stdout, load the Eyes token before setup and
-//! // configure its local filter on the stdout layer. This filter does not
-//! // restrict Eyes, PostHog OTLP, or product capture.
-//! async fn run_with_custom_stdout(
-//!     org_id: uuid::Uuid,
-//!     app_id: uuid::Uuid,
-//! ) -> cja::Result<()> {
-//!     use tracing_subscriber::Layer as _;
-//!     let token = load_eyes_token().await?;
-//!     let stdout = tracing_subscriber::fmt::layer()
-//!         .json()
-//!         .with_writer(std::io::stdout)
-//!         .with_filter(tracing_subscriber::EnvFilter::new("info"));
-//!     let telemetry = cja::setup::TracingConfig::new("my-app")
-//!         .stdout_layer(stdout)
-//!         .eyes_ids(org_id, app_id)
-//!         .eyes_token(token)
-//!         .init()?;
-//!     let result = run_tasks().await;
-//!     telemetry.shutdown().await?;
-//!     result
-//! }
+//!                 // Job worker: stops claiming jobs, drains the in-flight one,
+//!                 // then releases its lock so another instance picks it up
+//!                 supervisor.spawn_jobs(
+//!                     app_state.clone(),
+//!                     Jobs, // your job registry (see jobs module docs)
+//!                     std::time::Duration::from_secs(60),
+//!                     cja::jobs::DEFAULT_MAX_RETRIES,
+//!                 );
 //!
-//! async fn run_tasks() -> cja::Result<()> {
-//!     let app_state = MyAppState { /* ... */ };
+//!                 // Cron worker: the builder runs only when cron is enabled
+//!                 supervisor.spawn_cron(|| Ok(cron::worker(app_state.clone())?))?;
 //!
-//!     // Registers SIGTERM/SIGINT and owns the shutdown sequence
-//!     let mut supervisor = Supervisor::new(ShutdownBudget::from_env())?;
-//!     let shutdown = supervisor.shutdown_token();
+//!                 // Cancellable, log-and-continue periodic task
+//!                 supervisor.spawn_periodic("prune", std::time::Duration::from_secs(300), || async {
+//!                     Ok(())
+//!                 });
 //!
-//!     // HTTP server: stops accepting connections when shutdown starts
-//!     supervisor.spawn("server",
-//!         cja::server::run_server_until(
-//!             routes(app_state.clone()),
-//!             shutdown.clone().cancelled_owned(),
-//!         )
-//!     );
-//!
-//!     // Job worker: stops claiming jobs, drains the in-flight one, then
-//!     // releases its lock so another instance picks it up immediately
-//!     supervisor.spawn("jobs",
-//!         cja::jobs::worker::job_worker(
-//!             app_state.clone(),
-//!             Jobs,  // your job registry (see jobs module docs)
-//!             std::time::Duration::from_secs(60),
-//!             cja::jobs::DEFAULT_MAX_RETRIES,
-//!             shutdown.clone(),
-//!             Default::default(),
-//!         )
-//!     );
-//!
-//!     // Returns Ok after a signal, Err if a task died on its own
-//!     supervisor.run().await
+//!                 // Returns Ok after a signal, Err if a task died on its own
+//!                 supervisor.run().await
+//!             },
+//!         ))
 //! }
 //! ```
 //!
+//! For platform-specific stdout, load the Eyes token before [`run`] and
+//! configure its local filter on the stdout layer. This filter does not
+//! restrict Eyes, `PostHog` OTLP, or product capture:
+//!
+//! ```rust,ignore
+//! use tracing_subscriber::Layer as _;
+//! let stdout = tracing_subscriber::fmt::layer()
+//!     .json()
+//!     .with_writer(std::io::stdout)
+//!     .with_filter(tracing_subscriber::EnvFilter::new("info"));
+//! let config = cja::setup::TracingConfig::new("my-app")
+//!     .stdout_layer(stdout)
+//!     .eyes_ids(org_id, app_id)
+//!     .eyes_token(token);
+//! ```
+//!
 //! See `crates/cja.app/` in the repository for a complete working example.
-//! Keep the telemetry handle and call `shutdown().await` after every application
-//! exit path. An underscore binding suppresses `must_use` but loses buffered
-//! Eyes and `PostHog` data. `PostHog`'s OTLP copy redacts sensitive query values
+//! [`run`] holds the telemetry handle and flushes it after every application
+//! exit path; code that calls `TracingConfig::init` itself must call
+//! `shutdown().await` on every exit path, since an underscore binding
+//! suppresses `must_use` but loses buffered Eyes and `PostHog` data. `PostHog`'s OTLP copy redacts sensitive query values
 //! (`code`, `state`, token, password, secret, key, signature and OTP keys),
 //! drops authorization/cookie headers, and passes job `self`, `value`, and
 //! serde `error.detail` fields through as Eyes does. Eyes keeps raw fields.
@@ -244,8 +225,10 @@ pub mod server;
 pub mod testing;
 
 pub mod app_state;
+pub mod boot;
 pub mod build_info;
 pub mod setup;
+pub use boot::{feature_enabled, run};
 
 pub use color_eyre;
 pub use color_eyre::Result;

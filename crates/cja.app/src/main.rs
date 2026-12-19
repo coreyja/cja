@@ -1,10 +1,8 @@
 use cja::{
     color_eyre::{self, eyre::Context as _},
-    server::{cookies::CookieKey, run_server_until},
+    server::cookies::CookieKey,
     setup::TracingConfig,
-    tasks::{ShutdownBudget, Supervisor},
 };
-use tracing::{error, info};
 
 mod demo;
 mod demo_logging;
@@ -64,116 +62,61 @@ fn main() -> color_eyre::Result<()> {
         .worker_threads(4)
         .enable_all()
         .build()?
-        .block_on(async { run_application().await })
-}
+        .block_on(cja::run(
+            TracingConfig::new("cja-site")
+                .version(env!("CARGO_PKG_VERSION"))
+                .stdout_layer(demo_logging::layer()),
+            |mut supervisor| async move {
+                let cron_registry = heartbeat::cron_registry()?;
+                let app_state = AppState::from_env(heartbeat::schedule(&cron_registry)).await?;
 
-async fn run_application() -> cja::Result<()> {
-    let telemetry_handle = TracingConfig::new("cja-site")
-        .version(env!("CARGO_PKG_VERSION"))
-        .stdout_layer(demo_logging::layer())
-        .init()?;
+                // This process has the complete cron and job registries; emit
+                // before the registry moves into the worker. Other roles must
+                // not send partial snapshots.
+                cja::posthog_manifest::emit_boot_manifest::<Jobs, AppState>(
+                    &app_state,
+                    &cja::posthog_manifest::BootManifest::new(
+                        "cja-site",
+                        &cron_registry,
+                        &heartbeat::TIMEZONE,
+                        &[],
+                        &[],
+                    )
+                    .git_sha(cja::build_info!().git_sha),
+                )?;
 
-    // Hold the outcome while telemetry flushes, so an early `?` inside
-    // `run_tasks` (a boot failure) still gets its last events out.
-    let result = run_tasks().await;
-    if let Err(error) = &result {
-        error!(error = %format_args!("{error:#}"), "application tasks failed");
-    }
-    let flush = telemetry_handle.shutdown().await;
-    if result.is_ok() {
-        flush?;
-    }
-    result
-}
-
-async fn run_tasks() -> cja::Result<()> {
-    let cron_registry = heartbeat::cron_registry()?;
-    let app_state = AppState::from_env(heartbeat::schedule(&cron_registry)).await?;
-
-    // This process has the complete cron and job registries; emit before the
-    // registry moves into the worker. Other roles must not send partial snapshots.
-    cja::posthog_manifest::emit_boot_manifest::<Jobs, AppState>(
-        &app_state,
-        &cja::posthog_manifest::BootManifest::new(
-            "cja-site",
-            &cron_registry,
-            &heartbeat::TIMEZONE,
-            &[],
-            &[],
-        )
-        .git_sha(cja::build_info!().git_sha),
-    )?;
-
-    info!("Spawning application tasks");
-    let mut supervisor = Supervisor::new(ShutdownBudget::from_env())?;
-
-    if is_feature_enabled("SERVER") {
-        info!("Server Enabled");
-        let pool = app_state.db.clone();
-        let token = supervisor.shutdown_token();
-        supervisor.spawn("demo-cleanup", async move {
-            let mut timer = tokio::time::interval(std::time::Duration::from_secs(300));
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    () = token.cancelled() => return Ok(()),
-                    _ = timer.tick() => {
-                        if demo::store::sweep(&pool).await.is_err() {
-                            error!("Demo cleanup failed");
-                        }
-                    }
+                // The demo sweep runs only where the server runs.
+                if supervisor.spawn_server(|| Ok(routes::router(app_state.clone())?))? {
+                    let pool = app_state.db.clone();
+                    supervisor.spawn_periodic(
+                        "demo-cleanup",
+                        std::time::Duration::from_secs(300),
+                        move || {
+                            let pool = pool.clone();
+                            async move {
+                                demo::store::sweep(&pool)
+                                    .await
+                                    .map_err(|e| color_eyre::eyre::eyre!("demo sweep failed: {e}"))
+                            }
+                        },
+                    );
                 }
-            }
-        });
-        let router = routes::router(app_state.clone())?;
-        supervisor.spawn(
-            "server",
-            run_server_until(router, supervisor.shutdown_token().cancelled_owned()),
-        );
-    } else {
-        info!("Server Disabled");
-    }
+                supervisor.spawn_jobs(
+                    app_state.clone(),
+                    Jobs,
+                    std::time::Duration::from_secs(5),
+                    cja::jobs::DEFAULT_MAX_RETRIES,
+                );
+                supervisor.spawn_cron(|| {
+                    Ok(cja::cron::Worker::new_with_timezone(
+                        app_state.clone(),
+                        cron_registry,
+                        heartbeat::TIMEZONE.clone(),
+                        std::time::Duration::from_secs(30),
+                    ))
+                })?;
 
-    if is_feature_enabled("JOBS") {
-        info!("Jobs Enabled");
-        supervisor.spawn(
-            "jobs",
-            cja::jobs::worker::job_worker(
-                app_state.clone(),
-                Jobs,
-                std::time::Duration::from_secs(5),
-                cja::jobs::DEFAULT_MAX_RETRIES,
-                supervisor.shutdown_token(),
-                cja::jobs::worker::JobWorkerConfig::default(),
-            ),
-        );
-    } else {
-        info!("Jobs Disabled");
-    }
-
-    if is_feature_enabled("CRON") {
-        info!("Cron Enabled");
-        let worker = cja::cron::Worker::new_with_timezone(
-            app_state.clone(),
-            cron_registry,
-            heartbeat::TIMEZONE.clone(),
-            std::time::Duration::from_secs(30),
-        );
-        let token = supervisor.shutdown_token();
-        supervisor.spawn("cron", async move {
-            worker.run(token).await;
-            Ok(())
-        });
-    } else {
-        info!("Cron Disabled");
-    }
-
-    supervisor.run().await
-}
-
-fn is_feature_enabled(feature: &str) -> bool {
-    let env_var_name = format!("{feature}_DISABLED");
-    let value = std::env::var(&env_var_name).unwrap_or_else(|_| "false".to_string());
-
-    value != "true"
+                supervisor.run().await
+            },
+        ))
 }
