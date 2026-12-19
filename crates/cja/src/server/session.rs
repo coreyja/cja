@@ -74,11 +74,10 @@ pub async fn prune(pool: &sqlx::PgPool, idle: std::time::Duration) -> crate::Res
             ACTIVITY_REFRESH_MIN_INTERVAL
         ));
     }
-    let result =
-        sqlx::query("DELETE FROM sessions WHERE updated_at < now() - make_interval(secs => $1)")
-            .bind(idle.as_secs_f64())
-            .execute(pool)
-            .await?;
+    let result = sqlx::query(crate::contract::SESSIONS_PRUNE)
+        .bind(idle.as_secs_f64())
+        .execute(pool)
+        .await?;
     Ok(result.rows_affected())
 }
 
@@ -457,14 +456,11 @@ async fn touch_if_stale(pool: &sqlx::PgPool, session: &CJASession) {
     if session.updated_at + ACTIVITY_REFRESH_MIN_INTERVAL > jiff::Timestamp::now() {
         return;
     }
-    let refreshed = sqlx::query(
-        "UPDATE sessions SET updated_at = now() \
-         WHERE session_id = $1 AND updated_at < now() - make_interval(secs => $2)",
-    )
-    .bind(session.session_id)
-    .bind(ACTIVITY_REFRESH_MIN_INTERVAL.as_secs_f64())
-    .execute(pool)
-    .await;
+    let refreshed = sqlx::query(crate::contract::SESSIONS_TOUCH)
+        .bind(session.session_id)
+        .bind(ACTIVITY_REFRESH_MIN_INTERVAL.as_secs_f64())
+        .execute(pool)
+        .await;
     if let Err(err) = refreshed {
         tracing::warn!("session activity refresh failed (non-fatal): {err:#}");
     }

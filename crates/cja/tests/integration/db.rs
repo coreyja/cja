@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use cja::db::{MIGRATION_LOCK_ID, migrate_all};
+use cja::db::{MIGRATION_LOCK_ID, merge_migrators, migrate_all, migrate_all_with};
 use sqlx::SqlSafeStr as _;
 use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::postgres::PgPoolOptions;
@@ -445,4 +445,74 @@ async fn migrate_all_rejects_a_conflicting_app_set_before_touching_the_database(
     assert!(ledger.is_none(), "ledger must not exist: {ledger:?}");
     assert_eq!(boot_lock_rows(&pool).await, 0);
     assert_eq!(any_advisory_rows(&pool).await, 0);
+}
+
+/// `merge_migrators` + `migrate_all_with` is what `migrate_all` is made of and
+/// what `cja migrate run` calls: same end state.
+#[tokio::test]
+async fn migrate_all_with_a_merged_set_matches_migrate_all() {
+    let (via_all, _guard_a) = test_db().await;
+    migrate_all(&via_all, &app_fixture()).await.unwrap();
+
+    let (via_with, _guard_b) = test_db().await;
+    let merged = merge_migrators(&sqlx::migrate!("./migrations"), &app_fixture()).unwrap();
+    migrate_all_with(&via_with, &merged).await.unwrap();
+
+    let ledger = |pool: PgPool| async move {
+        sqlx::query_as::<_, (i64, String, Vec<u8>)>(
+            "SELECT version, description, checksum FROM _sqlx_migrations ORDER BY version",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let a = ledger(via_all.clone()).await;
+    let b = ledger(via_with.clone()).await;
+    assert_eq!(i64::try_from(a.len()).unwrap(), CJA_VERSION_COUNT + 1);
+    assert_eq!(a, b);
+    for table in ["jobs", "crons", "sessions", "scaffold_things"] {
+        assert!(table_exists(&via_with, table).await, "{table} missing");
+    }
+    wait_until_no_advisory_locks(&via_with).await;
+
+    // Same refusal before pending DDL as migrate_all.
+    sqlx::query(
+        "UPDATE _sqlx_migrations SET checksum = decode('00','hex') WHERE version = 20231210151519",
+    )
+    .execute(&via_with)
+    .await
+    .unwrap();
+    let err = migrate_all_with(&via_with, &merged).await.unwrap_err();
+    assert!(format!("{err:#}").contains("20231210151519"), "{err:#}");
+}
+
+#[tokio::test]
+async fn merge_migrators_rejects_a_conflict_without_a_database() {
+    let app = Migrator::with_migrations(vec![Migration::new(
+        20_231_210_151_519,
+        "AddJobsTable".into(),
+        MigrationType::Simple,
+        "CREATE TABLE not_jobs (id INT);".into_sql_str(),
+        false,
+    )]);
+    let err = merge_migrators(&sqlx::migrate!("./migrations"), &app)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("conflicts"), "{err}");
+}
+
+/// A cja set other than the embedded one (what the CLI reads from the app's
+/// locked cja checkout) is merged as given.
+#[tokio::test]
+async fn merge_migrators_uses_the_supplied_cja_set() {
+    let only_one = Migrator::with_migrations(vec![Migration::new(
+        20_269_999_000_000,
+        "FixtureLocked".into(),
+        MigrationType::Simple,
+        "CREATE TABLE fixture_locked (id INT);".into_sql_str(),
+        false,
+    )]);
+    let merged = merge_migrators(&only_one, &app_fixture()).unwrap();
+    let got: Vec<i64> = merged.iter().map(|m| m.version).collect();
+    assert_eq!(got, vec![20_269_999_000_000, 20_271_108_000_001]);
 }

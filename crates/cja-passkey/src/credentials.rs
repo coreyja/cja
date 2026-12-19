@@ -14,24 +14,19 @@ pub(crate) fn normalize(name: &str) -> Result<&str> {
     }
 }
 pub(crate) async fn exclusions(pool: &PgPool, owner: Uuid) -> Result<Vec<CredentialID>> {
-    sqlx::query_scalar::<_, String>(
-        "SELECT credential_id
-         FROM passkey_credentials
-         WHERE user_id=$1
-         ORDER BY created_at DESC, passkey_id LIMIT 20",
-    )
-    .bind(owner)
-    .fetch_all(pool)
-    .await
-    .wrap_err("list exclusions")?
-    .into_iter()
-    .map(|id| {
-        Ok(URL_SAFE_NO_PAD
-            .decode(id)
-            .wrap_err("decode credential ID")?
-            .into())
-    })
-    .collect()
+    sqlx::query_scalar::<_, String>(crate::contract::CREDENTIALS_EXCLUSIONS)
+        .bind(owner)
+        .fetch_all(pool)
+        .await
+        .wrap_err("list exclusions")?
+        .into_iter()
+        .map(|id| {
+            Ok(URL_SAFE_NO_PAD
+                .decode(id)
+                .wrap_err("decode credential ID")?
+                .into())
+        })
+        .collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -43,16 +38,11 @@ pub struct CredentialSummary {
 }
 #[tracing::instrument(skip_all)]
 pub async fn list(pool: &PgPool, owner: Uuid) -> Result<Vec<CredentialSummary>> {
-    let rows = sqlx::query(
-        "SELECT passkey_id, name, created_at, last_used_at
-         FROM passkey_credentials
-         WHERE user_id=$1
-         ORDER BY created_at DESC, passkey_id",
-    )
-    .bind(owner)
-    .fetch_all(pool)
-    .await
-    .wrap_err("list passkeys")?;
+    let rows = sqlx::query(crate::contract::CREDENTIALS_LIST)
+        .bind(owner)
+        .fetch_all(pool)
+        .await
+        .wrap_err("list passkeys")?;
     rows.into_iter()
         .map(|r| {
             Ok(CredentialSummary {
@@ -77,17 +67,15 @@ pub async fn rename(
     id: Uuid,
     name: &str,
 ) -> Result<bool> {
-    Ok(
-        sqlx::query("UPDATE passkey_credentials SET name=$3 WHERE user_id=$1 AND passkey_id=$2")
-            .bind(owner)
-            .bind(id)
-            .bind(normalize(name)?)
-            .execute(&mut **tx)
-            .await
-            .wrap_err("rename key")?
-            .rows_affected()
-            == 1,
-    )
+    Ok(sqlx::query(crate::contract::CREDENTIALS_RENAME)
+        .bind(owner)
+        .bind(id)
+        .bind(normalize(name)?)
+        .execute(&mut **tx)
+        .await
+        .wrap_err("rename key")?
+        .rows_affected()
+        == 1)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -105,23 +93,18 @@ pub async fn revoke(
     id: Uuid,
     allow: impl FnOnce(i64) -> bool + Send,
 ) -> Result<RevokeOutcome> {
-    let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT passkey_id
-         FROM passkey_credentials
-         WHERE user_id=$1
-         ORDER BY passkey_id FOR UPDATE",
-    )
-    .bind(owner)
-    .fetch_all(&mut **tx)
-    .await
-    .wrap_err("lock inventory")?;
+    let ids: Vec<Uuid> = sqlx::query_scalar(crate::contract::CREDENTIALS_REVOKE_LOCK)
+        .bind(owner)
+        .fetch_all(&mut **tx)
+        .await
+        .wrap_err("lock inventory")?;
     if !ids.contains(&id) {
         return Ok(RevokeOutcome::NotFound);
     }
     if !allow(i64::try_from(ids.len() - 1).wrap_err("count remaining keys")?) {
         return Ok(RevokeOutcome::Denied);
     }
-    let rows = sqlx::query("DELETE FROM passkey_credentials WHERE user_id=$1 AND passkey_id=$2")
+    let rows = sqlx::query(crate::contract::CREDENTIALS_REVOKE_DELETE)
         .bind(owner)
         .bind(id)
         .execute(&mut **tx)

@@ -54,3 +54,13 @@ jobs:
 
       - name: Check sqlx prepare
         run: ./scripts/sqlx.sh --check
+
+      # The schema contract check must pass on a fresh Postgres 15 database
+      # too (check-rust.yml covers Postgres 16). Its tests create their own
+      # scratch databases from DATABASE_URL.
+      - name: Schema contract on Postgres 15
+        env:
+          SQLX_OFFLINE: "true"
+        run: |
+          cargo test -p cja --test lib integration::contract -- --test-threads=1 2>&1 | tee contract.log
+          grep -E "test result: ok\. [1-9][0-9]* passed" contract.log

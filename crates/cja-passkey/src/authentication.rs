@@ -54,16 +54,12 @@ impl LoginAttempt<'_> {
     #[tracing::instrument(skip_all)]
     pub async fn verify(self, tx: &mut Transaction<'_, Postgres>) -> Result<Authenticated> {
         let id = self.assertion.get_credential_id();
-        let row = sqlx::query(
-            "SELECT passkey_id, user_id, passkey
-         FROM passkey_credentials
-         WHERE credential_id=$1 FOR UPDATE",
-        )
-        .bind(URL_SAFE_NO_PAD.encode(id))
-        .fetch_optional(&mut **tx)
-        .await
-        .wrap_err("lock passkey")?
-        .ok_or(Error::Refused)?;
+        let row = sqlx::query(crate::contract::CREDENTIALS_LOCK)
+            .bind(URL_SAFE_NO_PAD.encode(id))
+            .fetch_optional(&mut **tx)
+            .await
+            .wrap_err("lock passkey")?
+            .ok_or(Error::Refused)?;
         let user_id: Uuid = row.try_get("user_id").wrap_err("read owner")?;
         let passkey_id: Uuid = row.try_get("passkey_id").wrap_err("read key ID")?;
         if self
@@ -91,17 +87,13 @@ impl LoginAttempt<'_> {
             .map_err(|_| Error::Refused)?;
         stored.update_credential(&result).ok_or(Error::Refused)?;
         let json = serde_json::to_value(stored).wrap_err("encode updated key")?;
-        let rows = sqlx::query(
-            "UPDATE passkey_credentials
-         SET passkey=$1, last_used_at=clock_timestamp()
-         WHERE passkey_id=$2 AND user_id=$3",
-        )
-        .bind(json)
-        .bind(passkey_id)
-        .bind(user_id)
-        .execute(&mut **tx)
-        .await
-        .wrap_err("record login")?;
+        let rows = sqlx::query(crate::contract::CREDENTIALS_UPDATE_ON_LOGIN)
+            .bind(json)
+            .bind(passkey_id)
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await
+            .wrap_err("record login")?;
         if rows.rows_affected() != 1 {
             return Err(Error::Refused);
         }
