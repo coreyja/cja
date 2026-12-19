@@ -25,7 +25,7 @@ use std::fmt;
 use rig_agent::completion::{PromptError, StructuredOutputError};
 use rig_core::error::{ErrorKind, ProviderError};
 
-use crate::transport::{CONNECT_MARKER, TIMEOUT_MARKER};
+use crate::transport::{BODY_LIMIT_MARKER, CONNECT_MARKER, TIMEOUT_MARKER};
 
 const IDENTITY_403_BODY: &str = "forbidden: caller identity could not be determined";
 const ADMIN_403_BODY: &str = "admin only";
@@ -237,6 +237,18 @@ pub enum Error {
         #[source]
         source: SanitizedError,
     },
+    /// A 2xx reply's body exceeded the configured success-body cap
+    /// ([`crate::LlmConfig::max_success_body`]) while the transport read it.
+    /// Terminal, never retried: the call completed upstream and may have
+    /// been billed, and a retry would buffer the same oversized body.
+    /// Carries no body bytes — only the sanitized transport source.
+    #[error(
+        "the gateway's reply body exceeded the success-body cap; raise LlmConfig::max_success_body if larger replies are legitimate"
+    )]
+    ResponseTooLarge {
+        #[source]
+        source: SanitizedError,
+    },
     /// Structured output failed to parse; `raw` is the model's output text.
     #[error("structured output did not parse")]
     SchemaParse {
@@ -321,6 +333,10 @@ impl fmt::Debug for Error {
                 .finish(),
             Self::Timeout { source } => f.debug_struct("Timeout").field("source", source).finish(),
             Self::Connect { source } => f.debug_struct("Connect").field("source", source).finish(),
+            Self::ResponseTooLarge { source } => f
+                .debug_struct("ResponseTooLarge")
+                .field("source", source)
+                .finish(),
             Self::SchemaParse { raw, error } => f
                 .debug_struct("SchemaParse")
                 .field("raw", &Redacted(raw))
@@ -428,6 +444,10 @@ impl Error {
             Self::Timeout {
                 source: SanitizedError::from_prompt(err, &[]),
             }
+        } else if is_http_transport && text.contains(BODY_LIMIT_MARKER) {
+            Self::ResponseTooLarge {
+                source: SanitizedError::from_prompt(err, &[]),
+            }
         } else {
             Self::Rig {
                 source: SanitizedError::opaque_prompt(err),
@@ -444,7 +464,8 @@ impl Error {
     /// The original rig [`PromptError`] this error was classified from,
     /// when it wraps one ([`Error::IdentityRejected`],
     /// [`Error::BudgetExceeded`], [`Error::AdminOnly`], [`Error::Upstream`],
-    /// [`Error::Timeout`], [`Error::Connect`], [`Error::Rig`]).
+    /// [`Error::Timeout`], [`Error::Connect`], [`Error::ResponseTooLarge`],
+    /// [`Error::Rig`]).
     ///
     /// Its `Debug` and its `Display` can print model output, reply bodies,
     /// and serde value fragments — never log it, only inspect it.
@@ -456,6 +477,7 @@ impl Error {
             | Self::Upstream { source, .. }
             | Self::Timeout { source }
             | Self::Connect { source }
+            | Self::ResponseTooLarge { source }
             | Self::Rig { source } => source.prompt_error(),
             Self::SchemaParse { .. } | Self::EmptyStructuredOutput | Self::Config(_) => None,
         }
@@ -625,6 +647,16 @@ mod tests {
     }
 
     #[test]
+    fn body_limit_marker_classifies_on_the_report_path() {
+        let message = format!(
+            "HttpError: Http client error: {}",
+            TransportError::BodyLimit { cap: 64 }
+        );
+        let error = Error::from_prompt_error(report(&message));
+        assert!(matches!(error, Error::ResponseTooLarge { .. }), "{error:?}");
+    }
+
+    #[test]
     fn marker_text_in_model_output_is_not_classified_as_transport() {
         // A model-emitted tool name carrying the transport marker must NOT
         // classify as Connect/Timeout: `UnknownToolCall`'s Display
@@ -634,7 +666,7 @@ mod tests {
         // the marker check. Without the gate this error would surface as
         // `Timeout` whose sanitized source keeps the marker-bearing
         // Display — model output in the chain and in color_eyre reports.
-        for marker in [TIMEOUT_MARKER, CONNECT_MARKER] {
+        for marker in [TIMEOUT_MARKER, CONNECT_MARKER, BODY_LIMIT_MARKER] {
             let err = PromptError::UnknownToolCall {
                 tool_name: format!("{marker} {DEBUG_SENTINEL}"),
                 available_tools: vec!["add".to_owned()],
@@ -658,6 +690,17 @@ mod tests {
         assert!(matches!(
             Error::from_prompt_error(err),
             Error::Timeout { .. }
+        ));
+    }
+
+    #[test]
+    fn body_limit_marker_classifies_on_the_provider_path() {
+        let err = PromptError::Provider(ProviderError::Http(Arc::new(
+            http_client::Error::instance(TransportError::BodyLimit { cap: 64 }),
+        )));
+        assert!(matches!(
+            Error::from_prompt_error(err),
+            Error::ResponseTooLarge { .. }
         ));
     }
 

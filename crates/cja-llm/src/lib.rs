@@ -170,6 +170,7 @@ pub const DEFAULT_MAX_TURNS: usize = 8;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_MAX_SUCCESS_BODY: usize = 4 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests {
@@ -435,6 +436,68 @@ mod tests {
             fake.requests().len(),
             1,
             "the fake saw the request; the timeout did not retry it"
+        );
+    }
+
+    /// An oversized 2xx body is terminal and typed: the call fails with
+    /// [`Error::ResponseTooLarge`] after exactly one attempt (the call
+    /// completed upstream and may be billed), and no body byte reaches any
+    /// error output — not the error's own Display/Debug, not any
+    /// `source()` link, not a chain-walking `color_eyre` report.
+    #[tokio::test]
+    async fn oversized_success_body_is_terminal_and_typed() {
+        const CAP: usize = 64;
+        const SENTINEL: &str = "SENTINEL-BODY-4e7c";
+        let fake = FakeGateway::start().await;
+        let body = format!("{}{}", SENTINEL, "z".repeat(CAP + 1 - SENTINEL.len()));
+        fake.status(200, &body);
+        let llm = Llm::new(&config(&fake.url()).max_success_body(CAP)).unwrap();
+
+        let error = llm.complete(MODEL, "ping").await.unwrap_err();
+        assert!(matches!(error, Error::ResponseTooLarge { .. }), "{error:?}");
+        assert!(!error.to_string().contains(SENTINEL), "{error}");
+        assert!(!format!("{error:?}").contains(SENTINEL));
+        let mut link = std::error::Error::source(&error);
+        while let Some(current) = link {
+            assert!(
+                !current.to_string().contains(SENTINEL),
+                "a source link leaked body content"
+            );
+            assert!(!format!("{current:?}").contains(SENTINEL));
+            link = current.source();
+        }
+        assert!(
+            !format!("{:?}", color_eyre::Report::from(error)).contains(SENTINEL),
+            "color_eyre leaked body content"
+        );
+        assert_eq!(fake.requests().len(), 1, "over-cap is terminal");
+    }
+
+    /// The capped reader stops at the cap instead of draining: the first
+    /// SSE chunk alone far exceeds the cap and the second chunk is 5s away,
+    /// so an over-cap call returns immediately with
+    /// [`Error::ResponseTooLarge`] instead of blocking on the rest of the
+    /// body (a draining reader would hit the 2s request deadline and
+    /// surface `Error::Timeout` instead — both assertions discriminate).
+    /// This is the wire-level proof that memory stays bounded.
+    #[tokio::test]
+    async fn capped_reader_stops_at_the_cap_instead_of_draining() {
+        const CAP: usize = 64;
+        let fake = FakeGateway::start().await;
+        fake.chat_stream_with_gap(
+            MODEL,
+            &["x".repeat(2048).as_str(), "never read"],
+            Duration::from_secs(5),
+        );
+        let llm = Llm::new(&config(&fake.url()).max_success_body(CAP)).unwrap();
+
+        let started = std::time::Instant::now();
+        let error = llm.complete(MODEL, "ping").await.unwrap_err();
+        assert!(matches!(error, Error::ResponseTooLarge { .. }), "{error:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the reader stopped at the cap, never waiting for the delayed chunk: {:?}",
+            started.elapsed()
         );
     }
 
