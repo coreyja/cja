@@ -111,6 +111,19 @@ pub trait JobRegistry<AppState: app_state::AppState> {
 /// // Register all your job types with the macro
 /// impl_job_registry!(MyAppState, ProcessPaymentJob, SendNotificationJob);
 /// ```
+///
+/// # Zero-job registries
+///
+/// Passing no job types yields a valid registry with no job names, replacing a
+/// hand-written empty `JobRegistry`. Its `run_job` always fails with
+/// [`UnknownJobType`](crate::jobs::UnknownJobType). Use it only where a
+/// `JobRegistry` bound is required and nothing is dispatched (for example a
+/// cron-only role emitting a manifest); the cron worker takes a `CronRegistry`
+/// instead. Register real jobs for any enqueued work.
+///
+/// ```rust,ignore
+/// cja::impl_job_registry!(MyAppState,);
+/// ```
 #[macro_export]
 macro_rules! impl_job_registry {
     ($state:ty, $($job_type:ty),*) => {
@@ -118,6 +131,7 @@ macro_rules! impl_job_registry {
 
         #[async_trait::async_trait]
         impl $crate::jobs::registry::JobRegistry<$state> for Jobs {
+            #[allow(unused_imports, unused_variables)]
             async fn run_job(
                 &self,
                 job: &$crate::jobs::worker::JobFromDB,
@@ -137,12 +151,14 @@ macro_rules! impl_job_registry {
                 }
             }
 
+            #[allow(unused_imports, unused_variables)]
             fn job_names() -> &'static [&'static str] {
                 use $crate::jobs::Job as _;
 
                 &[$(<$job_type>::NAME),*]
             }
 
+            #[allow(unused_imports, unused_variables)]
             fn max_runtime(&self, name: &str) -> std::time::Duration {
                 use $crate::jobs::Job as _;
 
@@ -152,6 +168,7 @@ macro_rules! impl_job_registry {
                 }
             }
 
+            #[allow(unused_imports, unused_variables)]
             fn concurrency(&self, name: &str) -> $crate::jobs::Concurrency {
                 use $crate::jobs::Job as _;
 
@@ -222,5 +239,46 @@ mod test {
 
         let names = <Jobs as JobRegistry<TestAppState>>::job_names();
         assert_eq!(names, &["FirstJob", "SecondJob"]);
+    }
+
+    mod zero_jobs {
+        use super::{AppState, TestAppState};
+        use crate::jobs::registry::JobRegistry as _;
+
+        impl_job_registry!(TestAppState,);
+
+        #[tokio::test]
+        async fn run_job_reports_unknown_job_type() {
+            let state = TestAppState {
+                db: sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/unused").unwrap(),
+                cookie_key: crate::server::cookies::CookieKey::generate(),
+            };
+            assert_eq!(state.version(), "test");
+            let job = crate::jobs::worker::JobFromDB {
+                job_id: uuid::Uuid::new_v4(),
+                name: "Mystery".to_owned(),
+                payload: serde_json::Value::Null,
+                priority: 0,
+                run_at: jiff::Timestamp::now(),
+                created_at: jiff::Timestamp::now(),
+                context: String::new(),
+                error_count: 0,
+                last_error_message: None,
+                last_failed_at: None,
+            };
+            let error = Jobs
+                .run_job(
+                    &job,
+                    state,
+                    crate::jobs::CancellationToken::new(),
+                    crate::jobs::worker::ConcurrencySlot::untracked(),
+                )
+                .await
+                .unwrap_err();
+            let unknown = error
+                .downcast_ref::<crate::jobs::UnknownJobType>()
+                .expect("UnknownJobType");
+            assert_eq!(unknown.0, "Mystery");
+        }
     }
 }
