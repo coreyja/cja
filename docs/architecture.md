@@ -44,7 +44,6 @@ crates/
   cja-build/        — Compile-time static hashing, type checking, and bundling
   cja.app/          — Example application (canonical usage reference)
   cli/              — `cja` CLI tool (project scaffolding)
-migrations/         — Partial, best-effort copy of crates/cja/migrations/ (see Migration Locations)
 ```
 
 ### Module Tree (`crates/cja/src/`)
@@ -53,7 +52,7 @@ migrations/         — Partial, best-effort copy of crates/cja/migrations/ (see
 lib.rs             — Re-exports (uuid, color_eyre, maud, jiff; sqlx and jiff_sqlx with postgres)
 app_state.rs       — AppState trait
 setup.rs           — tracing initialization (stdout + Eyes + optional PostHog OTLP)
-db.rs              — With postgres: run_migrations() via sqlx::migrate!("./migrations")
+db.rs              — With postgres: run_migrations() (framework-only apps); combined_migrator() and the combined_migrator! test macro; migrate_all()/connect_and_migrate() run the merged cja+app set under the boot advisory lock
 tasks.rs           — Supervisor, ShutdownBudget, NamedTask, wait_for_first_error
 jobs/
   mod.rs           — Job trait, enqueue logic, constants (DEFAULT_MAX_RETRIES, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_RECLAIM_WINDOW)

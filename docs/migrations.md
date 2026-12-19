@@ -25,7 +25,9 @@ the app's own set into ONE migrator:
 - A down migration with no forward at its version is rejected.
 - One deterministic ordering: ascending version.
 - `ignore_missing` is on, so unrelated rows in `_sqlx_migrations` (siblings
-  such as `cja-passport`) are tolerated.
+  such as `cja-passport`) are tolerated. Sibling crates run their own
+  migrations **before** `migrate_all` — see
+  `crates/cja-passport/README.md` for the passport boot order.
 - The app migrator must use the default `_sqlx_migrations` table and no
   `create_schemas`.
 

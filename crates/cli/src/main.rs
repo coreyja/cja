@@ -424,10 +424,12 @@ fn sync_migrations(dry_run: bool) -> Result<()> {
 /// - Template file generation
 /// - Feature-based conditional logic
 ///
-/// The generated app boots through `cja::db::connect_and_migrate`, which merges cja's migrations with the app's and runs them under the boot lock (its `migrations/` dir starts empty, reserved
-/// for the app's own migrations), and depends on cja from git — `github_repo`
-/// customizes the repository and `branch` the branch (both default to the
-/// canonical repo's `main`).
+/// The generated app boots through `cja::db::connect_and_migrate`, which
+/// merges cja's migrations with the app's and runs them under the boot lock
+/// (its `migrations/` dir starts empty, reserved for the app's own
+/// migrations), and depends on cja from git — `github_repo` customizes the
+/// repository and `branch` the branch (both default to the canonical repo's
+/// `main`).
 ///
 /// # Arguments
 ///
@@ -537,10 +539,12 @@ fn create_project(
 ///
 /// This function adds CJA to an existing Cargo project, creating the necessary
 /// files and structure while preserving the existing project configuration.
-/// The generated boot path boots through `cja::db::connect_and_migrate`, which merges cja's migrations with the app's and runs them under the boot lock (the `migrations/` dir starts empty, reserved
-/// for the app's own migrations), and adds cja as a git dependency —
-/// `github_repo` customizes the repository and `branch` the branch (both
-/// default to the canonical repo's `main`).
+/// The generated boot path boots through `cja::db::connect_and_migrate`,
+/// which merges cja's migrations with the app's and runs them under the boot
+/// lock (the `migrations/` dir starts empty, reserved for the app's own
+/// migrations), and adds cja as a git dependency — `github_repo` customizes
+/// the repository and `branch` the branch (both default to the canonical
+/// repo's `main`).
 ///
 /// # Arguments
 ///
@@ -944,7 +948,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ///
 /// ## Always Included
 /// - Standard imports and `AppState` struct
-/// - Database connection pooling with `cja::db::connect_and_migrate` merges cja's and the app's migrations and runs them under the boot lock
+/// - Database connection pooling via `cja::db::connect_and_migrate`, which
+///   merges cja's and the app's migrations and runs them under the boot lock
 /// - Tokio runtime setup and application lifecycle via `cja::tasks::Supervisor`
 /// - HTTP server with basic routing
 /// - Environment-based feature toggling

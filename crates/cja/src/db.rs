@@ -339,7 +339,7 @@ async fn log_pending(conn: &mut sqlx::PgConnection, migrator: &Migrator) {
 /// Tolerates foreign rows in `_sqlx_migrations` (your app's own migrations,
 /// or those of sibling crates like `cja-passport`), so this composes with
 /// other migrators over the same table — see the module-level docs
-/// ("App migrations").
+/// ("The merged migrator").
 ///
 /// Two protections are traded away for that tolerance: rows recorded by a
 /// NEWER cja are also ignored, so booting an older binary against a database
