@@ -443,7 +443,7 @@ mod tests {
     }
     impl std::error::Error for FakeDb {}
     impl DatabaseError for FakeDb {
-        fn message(&self) -> &str {
+        fn message(&self) -> &'static str {
             "fake message"
         }
         fn code(&self) -> Option<Cow<'_, str>> {
