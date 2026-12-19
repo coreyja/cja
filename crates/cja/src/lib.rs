@@ -244,6 +244,7 @@ pub mod server;
 pub mod testing;
 
 pub mod app_state;
+pub mod build_info;
 pub mod setup;
 
 pub use color_eyre;

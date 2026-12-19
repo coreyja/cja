@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use axum::{Router, extract::State, routing::get};
+use axum::Router;
 use cja::{app_state::AppState, server::cookies::CookieKey};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -28,10 +28,7 @@ async fn stateless_app_serves_health_route() {
         cookie_key: CookieKey::generate(),
     };
     let routes = Router::new()
-        .route(
-            "/health",
-            get(|State(state): State<StatelessState>| async move { state.version().to_owned() }),
-        )
+        .merge(cja::server::health_router::<StatelessState>())
         .with_state(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -44,7 +41,19 @@ async fn stateless_app_serves_health_route() {
 
     let response = reqwest::get(format!("http://{addr}/health")).await.unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_eq!(response.text().await.unwrap(), "1.0.0");
+    assert_eq!(
+        response.headers()[reqwest::header::CACHE_CONTROL],
+        "no-store"
+    );
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["version"], "1.0.0");
+    assert_eq!(body["git_sha"], "unknown");
+    // No `postgres` feature: no probe, field present but null.
+    assert_eq!(
+        body.get("database_reachable"),
+        Some(&serde_json::Value::Null)
+    );
 
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(2), server)

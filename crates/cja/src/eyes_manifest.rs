@@ -22,14 +22,15 @@
 //! let app_state = AppState::from_env().await?;
 //! let cron_registry = cron_registry();
 //! cja::eyes_manifest::send_boot_manifest::<Jobs, AppState>(
-//!     Some(env!("CARGO_PKG_VERSION")),
-//!     option_env!("VERGEN_GIT_SHA"),
+//!     Some(cja::build_info!().version),
+//!     Some(cja::build_info!().git_sha),
 //!     Some(&cron_registry),
 //! );
 //! ```
 //!
 //! `app_version` and `git_sha` are explicit because cja cannot read the
-//! application's compile-time environment. Pass `None` when unavailable.
+//! application's compile-time environment; use `cja::build_info!()` to
+//! produce them. Pass `None` when unavailable.
 //!
 //! # Metrics, dashboards and alerts
 //!
@@ -227,6 +228,9 @@ fn monitor_declarations<S: AppState>(
 #[cfg(feature = "cron")]
 /// Builds and validates an authoritative manifest from application state.
 ///
+/// A `None` `app_version` or `git_sha` defaults to [`AppState::version`] /
+/// [`AppState::git_sha`]; explicit values override.
+///
 /// An empty declaration list becomes `Some([])`. Locally detectable invalid
 /// declarations are returned synchronously. Rejection of the Eyes server's own
 /// origin requires server context and is reported asynchronously when sent.
@@ -240,12 +244,17 @@ where
     J: JobRegistry<S>,
     S: AppState,
 {
+    let app_version = app_version.or_else(|| Some(state.version()));
+    let git_sha = git_sha.or_else(|| Some(state.git_sha()));
     let manifest = build_boot_manifest::<J, S>(app_version, git_sha, cron_registry);
     finish_state_manifest(state, manifest)
 }
 
 #[cfg(not(feature = "cron"))]
 /// Builds and validates an authoritative manifest from application state.
+///
+/// A `None` `app_version` or `git_sha` defaults to [`AppState::version`] /
+/// [`AppState::git_sha`]; explicit values override.
 ///
 /// An empty declaration list becomes `Some([])`. Locally detectable invalid
 /// declarations are returned synchronously. Rejection of the Eyes server's own
@@ -259,6 +268,8 @@ where
     J: JobRegistry<S>,
     S: AppState,
 {
+    let app_version = app_version.or_else(|| Some(state.version()));
+    let git_sha = git_sha.or_else(|| Some(state.git_sha()));
     let manifest = build_boot_manifest::<J, S>(app_version, git_sha);
     finish_state_manifest(state, manifest)
 }
@@ -328,8 +339,8 @@ where
 ///
 /// ```rust,ignore
 /// let manifest = cja::eyes_manifest::build_boot_manifest::<Jobs, AppState>(
-///     Some(env!("CARGO_PKG_VERSION")),
-///     option_env!("VERGEN_GIT_SHA"),
+///     Some(cja::build_info!().version),
+///     Some(cja::build_info!().git_sha),
 ///     Some(&cron_registry),
 /// )
 /// .base_url("https://arena.battlesnake.com")
@@ -344,6 +355,9 @@ pub fn send_manifest(manifest: AppManifest) {
 }
 
 /// Sends an authoritative state-aware manifest. Use `::<Jobs, _>(&app_state, ...)`.
+///
+/// A `None` `app_version` or `git_sha` defaults to [`AppState::version`] /
+/// [`AppState::git_sha`].
 ///
 /// # Errors
 /// Returns a declaration error only when Eyes is configured. Callers should
@@ -393,6 +407,9 @@ where
 }
 
 /// Sends an authoritative state-aware manifest. Use `::<Jobs, _>(&app_state, ...)`.
+///
+/// A `None` `app_version` or `git_sha` defaults to [`AppState::version`] /
+/// [`AppState::git_sha`].
 ///
 /// # Errors
 /// Returns a declaration error only when Eyes is configured. Callers should
@@ -470,6 +487,9 @@ mod tests {
         fn version(&self) -> &'static str {
             "test"
         }
+        fn git_sha(&self) -> &'static str {
+            "deadbeef"
+        }
         fn db(&self) -> &sqlx::PgPool {
             &self.db
         }
@@ -527,6 +547,31 @@ mod tests {
     #[cfg(not(feature = "cron"))]
     fn build_from_state(s: &TestAppState) -> Result<AppManifest, BootManifestDeclarationError> {
         build_boot_manifest_from_state::<Jobs, TestAppState>(s, None, None)
+    }
+
+    #[tokio::test]
+    async fn state_build_metadata_defaults_and_overrides() {
+        let state = test_state(None, vec![]);
+        let m = build_from_state(&state).unwrap();
+        assert_eq!(m.app_version.as_deref(), Some("test"));
+        assert_eq!(m.git_sha.as_deref(), Some("deadbeef"));
+
+        let build = |v: Option<&str>, g: Option<&str>| {
+            #[cfg(feature = "cron")]
+            let r = build_boot_manifest_from_state::<Jobs, TestAppState>(&state, v, g, None);
+            #[cfg(not(feature = "cron"))]
+            let r = build_boot_manifest_from_state::<Jobs, TestAppState>(&state, v, g);
+            r.unwrap()
+        };
+        let m = build(Some("2.0.0"), None);
+        assert_eq!(m.app_version.as_deref(), Some("2.0.0"));
+        assert_eq!(m.git_sha.as_deref(), Some("deadbeef"));
+        let m = build(None, Some("abc123"));
+        assert_eq!(m.app_version.as_deref(), Some("test"));
+        assert_eq!(m.git_sha.as_deref(), Some("abc123"));
+        let m = build(Some("2.0.0"), Some("abc123"));
+        assert_eq!(m.app_version.as_deref(), Some("2.0.0"));
+        assert_eq!(m.git_sha.as_deref(), Some("abc123"));
     }
 
     #[tokio::test]

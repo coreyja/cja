@@ -188,8 +188,8 @@ jobs:
           set -euo pipefail
           test ! -e "$XDG_CACHE_HOME/cja"
           cargo test -p cja-build --lib real_tsc_ -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/tsc-tests.log"
-          grep -q 'test tool_cache::tests::real_tsc_valid_fixture ... ok' "$RUNNER_TEMP/tsc-tests.log"
-          grep -q 'test tool_cache::tests::real_tsc_type_error ... ok' "$RUNNER_TEMP/tsc-tests.log"
+          grep -q 'test assets::tool_cache::tests::real_tsc_valid_fixture ... ok' "$RUNNER_TEMP/tsc-tests.log"
+          grep -q 'test assets::tool_cache::tests::real_tsc_type_error ... ok' "$RUNNER_TEMP/tsc-tests.log"
           grep -Eq '^test result: ok\. 2 passed; 0 failed;' "$RUNNER_TEMP/tsc-tests.log"
           test -f "$XDG_CACHE_HOME/cja/tsc-7.0.2-linux-x64/.sha256"
       - name: Verify warm rerun on a new ambient declaration
@@ -205,16 +205,16 @@ jobs:
         run: |
           set -euo pipefail
           test ! -e "$XDG_CACHE_HOME/cja/tailwindcss-4.3.3-linux-x64"
-          CJA_REAL_TAILWIND_CACHE_HOME="$XDG_CACHE_HOME" cargo test -p cja-build --lib tests::real_tailwind_cold_cache -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/tailwind-real.log"
-          grep -q 'test tests::real_tailwind_cold_cache ... ok' "$RUNNER_TEMP/tailwind-real.log"
+          CJA_REAL_TAILWIND_CACHE_HOME="$XDG_CACHE_HOME" cargo test -p cja-build --lib assets::tests::real_tailwind_cold_cache -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/tailwind-real.log"
+          grep -q 'test assets::tests::real_tailwind_cold_cache ... ok' "$RUNNER_TEMP/tailwind-real.log"
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/tailwind-real.log"
           test -x "$XDG_CACHE_HOME/cja/tailwindcss-4.3.3-linux-x64"
       - name: Check Tailwind scanner against pinned binary
         shell: bash
         run: |
           set -euo pipefail
-          CJA_REAL_TAILWIND_CACHE_HOME="$XDG_CACHE_HOME" cargo test -p cja-build --lib tests::real_tailwind_adversarial_corpus -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/tailwind-corpus.log"
-          grep -q 'test tests::real_tailwind_adversarial_corpus ... ok' "$RUNNER_TEMP/tailwind-corpus.log"
+          CJA_REAL_TAILWIND_CACHE_HOME="$XDG_CACHE_HOME" cargo test -p cja-build --lib assets::tests::real_tailwind_adversarial_corpus -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/tailwind-corpus.log"
+          grep -q 'test assets::tests::real_tailwind_adversarial_corpus ... ok' "$RUNNER_TEMP/tailwind-corpus.log"
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/tailwind-corpus.log"
       - name: Verify warm Tailwind Rust source rerun
         shell: bash
@@ -223,6 +223,13 @@ jobs:
           cargo test -p cja-build --test rerun warm_tailwind_rust_source -- --ignored --exact --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/tailwind-rerun.log"
           grep -q 'test warm_tailwind_rust_source ... ok' "$RUNNER_TEMP/tailwind-rerun.log"
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/tailwind-rerun.log"
+      - name: Verify git SHA build info
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p cja-build --test rerun git_sha_build_info -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/gitsha.log"
+          grep -q 'test git_sha_build_info ... ok' "$RUNNER_TEMP/gitsha.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/gitsha.log"
 
   scaffold-check:
     name: Scaffold compiles
@@ -266,6 +273,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: superfly/flyctl-actions/setup-flyctl@master
-      - run: flyctl deploy --remote-only
+      - run: flyctl deploy --remote-only --build-arg GIT_SHA=$(git rev-parse HEAD)
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}

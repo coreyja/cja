@@ -332,9 +332,7 @@ edition = "2021"
 
     // Verify build.rs content
     let build_content = fs::read_to_string(temp.child("build.rs").path()).unwrap();
-    assert!(build_content.contains("vergen::EmitBuilder"));
-    assert!(build_content.contains("all_build()"));
-    assert!(build_content.contains("all_git()"));
+    assert!(build_content.contains("cja_build::emit_build_info()"));
 }
 
 #[test]

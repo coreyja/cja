@@ -110,6 +110,22 @@ pub trait AppState: Clone + Send + Sync + 'static {
     /// This is useful for health checks and debugging.
     fn version(&self) -> &str;
 
+    /// Returns the git SHA this binary was built from, for health checks and
+    /// boot manifests. Defaults to `"unknown"`; feed it from the macro:
+    ///
+    /// ```rust,ignore
+    /// fn git_sha(&self) -> &str {
+    ///     cja::build_info!().git_sha
+    /// }
+    /// ```
+    #[allow(
+        clippy::unnecessary_literal_bound,
+        reason = "trait signature must let implementors borrow from self"
+    )]
+    fn git_sha(&self) -> &str {
+        "unknown"
+    }
+
     /// Returns a reference to the database connection pool (`postgres` feature).
     /// The pool is typically shared across all requests.
     #[cfg(feature = "postgres")]
