@@ -162,3 +162,113 @@ fn warm_tailwind_rust_source() {
     build();
     assert_eq!(count(), 3, "outside edit must not rerun");
 }
+
+#[test]
+#[ignore = "launches nested Cargo builds"]
+fn git_sha_build_info() {
+    let _guard = SPAWN.lock().unwrap();
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let fixture = parent.join("app");
+    copy_tree(&manifest.join("tests/fixtures/gitsha-app"), &fixture);
+    let cargo_toml = fixture.join("Cargo.toml");
+    fs::write(
+        &cargo_toml,
+        fs::read_to_string(&cargo_toml)
+            .unwrap()
+            .replace("../../..", &manifest.display().to_string()),
+    )
+    .unwrap();
+    fs::copy(
+        manifest.join("../../Cargo.lock"),
+        fixture.join("Cargo.lock"),
+    )
+    .unwrap();
+    let marker = parent.join("runs");
+    let cargo = env::var("CARGO").unwrap();
+    let isolate = |cmd: &mut Command| {
+        cmd.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CEILING_DIRECTORIES", &parent);
+    };
+    // Build with an optional `GIT_SHA`, run the binary, return what it printed.
+    let build = |sha: Option<&str>| -> String {
+        let mut cmd = Command::new(&cargo);
+        cmd.args(["build", "--offline", "--manifest-path"])
+            .arg(&cargo_toml)
+            .env("CJA_GITSHA_MARKER", &marker)
+            .env("CARGO_TARGET_DIR", parent.join("target"))
+            .env("CARGO_BUILD_BUILD_DIR", parent.join("build"));
+        isolate(&mut cmd);
+        match sha {
+            Some(sha) => cmd.env("GIT_SHA", sha),
+            None => cmd.env_remove("GIT_SHA"),
+        };
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let run = Command::new(parent.join("target/debug/cja-gitsha-fixture"))
+            .output()
+            .unwrap();
+        assert!(run.status.success());
+        String::from_utf8(run.stdout).unwrap().trim().to_owned()
+    };
+    let runs = || fs::read_to_string(&marker).unwrap().lines().count();
+    let git = |args: &[&str]| -> String {
+        let mut cmd = Command::new("git");
+        cmd.args(args).current_dir(&fixture);
+        isolate(&mut cmd);
+        let output = cmd.output().expect("git is required for this test");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+
+    // 1. Outside a git checkout, no env: "unknown".
+    assert_eq!(build(None), "unknown");
+    assert_eq!(runs(), 1);
+    // 2. Env wins.
+    assert_eq!(build(Some("alpha")), "alpha");
+    assert_eq!(runs(), 2);
+    // 3. Same env: no spurious rerun.
+    assert_eq!(build(Some("alpha")), "alpha");
+    assert_eq!(
+        runs(),
+        2,
+        "unchanged GIT_SHA must not rerun the build script"
+    );
+    // 4. Changed env reruns.
+    assert_eq!(build(Some("beta")), "beta");
+    assert_eq!(runs(), 3);
+    // 5. Inside a git checkout, no env: HEAD.
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "-c",
+        "commit.gpgSign=false",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "fixture",
+    ]);
+    let head = git(&["rev-parse", "HEAD"]);
+    assert_ne!(head, "");
+    assert_eq!(build(None), head);
+    assert_eq!(runs(), 4);
+    // 6. Env overrides HEAD.
+    assert_eq!(build(Some("override")), "override");
+    assert_eq!(runs(), 5);
+}

@@ -33,6 +33,7 @@ pub fn router(app_state: AppState) -> Result<Router, cja::assets::AssetError> {
             &crate::site_assets::MANIFEST,
         ])?)
         .merge(crate::demo::router())
+        .merge(cja::server::health_router::<AppState>())
         .with_state(app_state))
 }
 

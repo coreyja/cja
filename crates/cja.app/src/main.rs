@@ -43,7 +43,11 @@ cja::impl_job_registry!(AppState, heartbeat::HeartbeatJob);
 
 impl cja::app_state::AppState for AppState {
     fn version(&self) -> &'static str {
-        "unknown"
+        cja::build_info!().version
+    }
+
+    fn git_sha(&self) -> &'static str {
+        cja::build_info!().git_sha
     }
 
     fn db(&self) -> &sqlx::PgPool {
@@ -96,7 +100,8 @@ async fn run_tasks() -> cja::Result<()> {
             &heartbeat::TIMEZONE,
             &[],
             &[],
-        ),
+        )
+        .git_sha(cja::build_info!().git_sha),
     )?;
 
     info!("Spawning application tasks");

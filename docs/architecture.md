@@ -66,6 +66,7 @@ server/
   mod.rs           — run_server(), middleware stack (request-user + tracing + cookies)
   app.rs           — App: default router + per-host routers, host dispatch
   error.rs         — standard ServerError/ApiError (HTML + JSON, opaque 500 bodies)
+  health.rs        — health_router(): GET /health (liveness + bounded DB probe, 200/503 JSON)
   routes.rs        — Typed routes: TypedPath derive (cja-macros) + RouterExt/WithQueryParams re-exports (axum-extra typed-routing)
   cookies/
     cookie_key.rs  — CookieKey (from COOKIE_KEY env or auto-generated)
@@ -119,6 +120,10 @@ Without `postgres`, a cloneable state with a `CookieKey` can implement only
 `version()` and `cookie_key()`. The `db`, `server::session`, and
 `testing::test_db` modules and the `sqlx`/`jiff_sqlx` re-exports are conditional.
 `DATABASE_URL` and migrations apply to the default/Postgres path.
+
+`git_sha()` is a defaulted method (`"unknown"`) symmetric with `version()`;
+apps override both from `cja::build_info!()`. The health endpoint and
+state-aware Eyes manifests read them from state.
 
 ### `Job<AS>` (`jobs/mod.rs`)
 
@@ -180,6 +185,18 @@ Incoming request
             → Handler (with extractors: Session, CookieJar, State, etc.)
               → Response
 ```
+
+### Health endpoint
+
+`cja::server::health_router::<AS>()` is a mergeable router fragment serving
+`GET`/`HEAD /health` (merge it before `.with_state(...)`). The body is JSON
+`{status, version, git_sha, database_reachable}` with `Cache-Control:
+no-store`. With `postgres` it runs a `SELECT 1` bounded by
+`DATABASE_CHECK_TIMEOUT` (5s, covering pool acquisition) and answers `503`
+with `"unavailable"` on failure. Without `postgres` there is no probe: always
+`200` with `database_reachable: null`. A `200` says nothing about workers or
+crons. Boot-time DB failures produce no response at all (the listener starts
+after connect/migrate), so watchdogs need their own timeout.
 
 ### Job Flow
 

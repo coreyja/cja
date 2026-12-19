@@ -1,6 +1,12 @@
 FROM rust:1-bookworm AS builder
 WORKDIR /app
 
+# Set at deploy time: flyctl deploy --build-arg GIT_SHA=$(git rev-parse HEAD).
+# .dockerignore excludes .git, so the in-image git fallback cannot run; this
+# build arg is the only source of the SHA in image builds.
+ARG GIT_SHA=
+ENV GIT_SHA=${GIT_SHA}
+
 COPY . .
 
 RUN cargo build --release --package cja-site
