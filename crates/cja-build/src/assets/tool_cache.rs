@@ -892,7 +892,7 @@ mod tests {
 
     #[test]
     fn tailwind_override_and_cache_rehash() {
-        let _guard = crate::SPAWN.lock().unwrap();
+        let _guard = crate::assets::SPAWN.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fake-tailwind");
         fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
@@ -970,7 +970,7 @@ mod tests {
 
     #[test]
     fn override_precedes_cache_and_offline() {
-        let _guard = crate::SPAWN.lock().unwrap();
+        let _guard = crate::assets::SPAWN.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fake-tsc");
         fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
@@ -1454,7 +1454,7 @@ mod tests {
 
     #[test]
     fn tsc_stdout_and_stderr_are_both_preserved() {
-        let _guard = crate::SPAWN.lock().unwrap();
+        let _guard = crate::assets::SPAWN.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("tsc");
         fs::write(&script, "#!/bin/sh\necho 'src/main.ts(1,1): error TS2322'\necho 'secondary stderr' >&2\nexit 1\n").unwrap();
@@ -1471,7 +1471,7 @@ mod tests {
     #[test]
     #[ignore = "requires a native TypeScript 7 download"]
     fn real_tsc_valid_fixture() {
-        let _guard = crate::SPAWN.lock().unwrap();
+        let _guard = crate::assets::SPAWN.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let frontend = dir.path().join("frontend");
         fs::create_dir(&frontend).unwrap();
@@ -1497,7 +1497,7 @@ mod tests {
     #[test]
     #[ignore = "requires a native TypeScript 7 download"]
     fn real_tsc_type_error() {
-        let _guard = crate::SPAWN.lock().unwrap();
+        let _guard = crate::assets::SPAWN.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let frontend = dir.path().join("frontend");
         fs::create_dir(&frontend).unwrap();

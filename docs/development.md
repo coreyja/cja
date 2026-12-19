@@ -133,6 +133,23 @@ Allowed lints (from `Cargo.toml`):
 - `no_effect_underscore_binding`
 - `items_after_statements`
 
+## Build info
+
+`GIT_SHA` precedence: the `GIT_SHA` env var (trimmed, non-empty), then
+`git rev-parse HEAD` in the package dir, then `"unknown"`. Call
+`cja_build::emit_build_info()` in `build.rs` (depend on `cja-build` with
+`default-features = false` to skip the asset toolchain) and read the result
+with `cja::build_info!()` in app code. Docker builds pass the SHA with
+`--build-arg GIT_SHA=...` because `.dockerignore` excludes `.git`.
+
+Local refresh semantics: cargo does not rerun the build script on ordinary
+source changes, so a locally-detected SHA is frozen at first build until
+`GIT_SHA` changes, `build.rs` is touched (`touch build.rs`), or (cja.app only)
+an asset path watched by `AssetsBuilder` changes. Production gets the exact
+SHA from the build arg. The served `git_sha` on `/health` is a
+deploy-verification signal: deploys are silent, so poll it against the
+expected merge SHA.
+
 ## Database Migrations
 
 ### Adding a New Framework Migration

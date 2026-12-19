@@ -49,6 +49,25 @@ async fn setup(p: &PgPool) -> Router {
     })
     .unwrap()
 }
+
+#[sqlx::test(migrations = false)]
+async fn health_reports_site_build_info(p: PgPool) {
+    let response = setup(&p)
+        .await
+        .oneshot(Request::get("/health").body(HttpBody::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    // CI supplies an independent expected value. Local builds can use the
+    // build script's output even when built outside a Git checkout.
+    let expected_sha = option_env!("CJA_TEST_EXPECTED_SHA").unwrap_or(env!("GIT_SHA"));
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(body["git_sha"], expected_sha);
+}
+
 async fn request(
     r: &Router,
     path: &str,

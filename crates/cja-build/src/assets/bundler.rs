@@ -1,6 +1,6 @@
 //! All Rolldown API use is confined to this module.
 
-use crate::{Entry, EntryFormat};
+use crate::assets::{Entry, EntryFormat};
 use rolldown::plugin::{
     HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookUsage, Plugin, PluginContext,
     PluginContextResolveOptions,
@@ -303,7 +303,7 @@ fn make_options(entry: &Entry, source: &Path, frontend: PathBuf, scratch: &Path)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AssetsBuilder, short_hash};
+    use crate::assets::{AssetsBuilder, short_hash};
 
     fn fixture(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -488,10 +488,10 @@ mod tests {
 
     #[test]
     fn final_map_and_js_hashes_are_content_derived() {
-        let _guard = crate::SPAWN.lock().unwrap();
+        let _guard = crate::assets::SPAWN.lock().unwrap();
         let root = fixture("basic");
         let out = tempfile::tempdir().unwrap();
-        let mut env = crate::tool_cache::ToolEnv::capture(&root);
+        let mut env = crate::assets::tool_cache::ToolEnv::capture(&root);
         env.tsc_override = Some(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/bin/fake-tsc")

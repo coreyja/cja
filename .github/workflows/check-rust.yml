@@ -46,6 +46,7 @@ jobs:
     env:
       DATABASE_URL: postgresql://postgres:postgres@localhost:5432/test_db
       SQLX_OFFLINE: true
+      CJA_TEST_EXPECTED_SHA: "0123456789abcdef0123456789abcdef01234567"
 
     steps:
       - name: Checkout
@@ -88,5 +89,20 @@ jobs:
       - name: Build
         run: cargo build --all-targets ${{ matrix.features-args }}
 
+      # Workspace feature unification enables cron through cja-site even in
+      # the jobs-only lane. Select cja alone to exercise both builder signatures.
+      - name: Test Eyes build metadata with and without cron
+        if: inputs.rust-version == 'stable' && matrix.features-name == 'jobs-only'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for features in jobs jobs,cron; do
+            cargo test --locked -p cja --no-default-features --features "$features" --test eyes_metadata -- --exact state_build_metadata_defaults_and_overrides 2>&1 | tee "$RUNNER_TEMP/eyes-metadata.log"
+            grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/eyes-metadata.log"
+          done
+
       - name: Run tests
+        env:
+          # Only the site's build script trims this input before compilation.
+          GIT_SHA: " ${{ env.CJA_TEST_EXPECTED_SHA }} "
         run: cargo test --all-targets ${{ matrix.features-args }}

@@ -5,7 +5,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use crate::{BuildError, watch_dir};
+use crate::assets::{BuildError, watch_dir};
 
 fn error(message: impl Into<String>) -> BuildError {
     BuildError::Frontend(message.into())
@@ -1311,7 +1311,7 @@ mod tests {
 
     #[test]
     fn eyes_css_fixture_accepts_allow_list() {
-        let portfolio = include_bytes!("../tests/fixtures/eyes/portfolio.css");
+        let portfolio = include_bytes!("../../tests/fixtures/eyes/portfolio.css");
         assert_eq!(portfolio.len(), 16_392);
         assert_eq!(
             hex::encode(Sha256::digest(portfolio)),
@@ -1324,7 +1324,7 @@ mod tests {
         fs::create_dir(app.join("out")).unwrap();
         fs::write(
             app.join("assets/input.css"),
-            include_bytes!("../tests/fixtures/eyes/input.css"),
+            include_bytes!("../../tests/fixtures/eyes/input.css"),
         )
         .unwrap();
         fs::write(app.join("assets/portfolio.css"), portfolio).unwrap();

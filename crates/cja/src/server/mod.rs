@@ -50,6 +50,15 @@
 //! See `cja::server::routes` for query parameters, mixing with plain
 //! `.route()` calls, and per-host routers.
 //!
+//! # Health
+//!
+//! Merge [`health_router`] into your router (before `.with_state(...)`) to
+//! serve `GET /health`: `200` with JSON `status`, `version`, `git_sha` and
+//! `database_reachable`, or `503` when the bounded database probe fails.
+//! Version and SHA come from `AppState::version` and `AppState::git_sha`
+//! (feed the latter from `cja::build_info!()`). See [`health`] for the full
+//! contract.
+//!
 //! # Sessions (`postgres` feature)
 //!
 //! With `postgres`, implement `session::AppSession` for your session type, then use
@@ -114,6 +123,9 @@ pub mod error;
 pub mod page;
 
 pub mod routes;
+
+pub mod health;
+pub use health::health_router;
 
 #[cfg(feature = "postgres")]
 pub mod session;

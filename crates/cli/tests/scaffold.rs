@@ -54,18 +54,25 @@ fn generated_boot_logs_errors_before_flushing_telemetry() {
     assert!(!source[run..flush].contains("supervisor.run().await"));
 }
 
-/// Rewrite the generated `cja = ...` dependency to a path dep on this
-/// checkout, so the compile runs against the code in this PR. Fails unless
-/// exactly one `cja = ` line was replaced: if the manifest format drifts, the
-/// test must not silently build against git main instead.
+/// Rewrite the generated `cja = ...` and `cja-build = ...` dependencies to
+/// path deps on this checkout, so the compile runs against the code in this
+/// PR. Fails unless exactly one line of each was replaced: if the manifest
+/// format drifts, the test must not silently build against git main instead.
 fn patch_cja_dep_to_checkout(manifest: &Path, cja_path: &Path) {
     let toml = fs::read_to_string(manifest).unwrap();
+    let build_path = cja_path.parent().unwrap().join("cja-build");
     let mut patched = Vec::with_capacity(toml.lines().count());
-    let mut replaced = 0;
+    let (mut replaced, mut replaced_build) = (0, 0);
     for line in toml.lines() {
         if line.starts_with("cja = ") {
             replaced += 1;
             patched.push(format!(r#"cja = {{ path = "{}" }}"#, cja_path.display()));
+        } else if line.starts_with("cja-build = ") {
+            replaced_build += 1;
+            patched.push(format!(
+                r#"cja-build = {{ path = "{}", default-features = false }}"#,
+                build_path.display()
+            ));
         } else {
             patched.push(line.to_string());
         }
@@ -73,6 +80,10 @@ fn patch_cja_dep_to_checkout(manifest: &Path, cja_path: &Path) {
     assert_eq!(
         replaced, 1,
         "expected exactly one `cja = ` dependency line to patch, found {replaced}; manifest:\n{toml}"
+    );
+    assert_eq!(
+        replaced_build, 1,
+        "expected exactly one `cja-build = ` dependency line to patch, found {replaced_build}; manifest:\n{toml}"
     );
     fs::write(manifest, patched.join("\n") + "\n").unwrap();
 }
@@ -121,7 +132,7 @@ fn run_cargo_check(project: &Path) -> (bool, String) {
 /// files (`src/...`, `build.rs...` — relative paths; the cja path dep's are
 /// absolute), and cargo's per-package summary line for the generated
 /// package (``warning: `myapp` (bin "myapp") generated N warnings``) as a
-/// backstop for warnings attributed to another path. vergen's outside-git
+/// backstop for warnings attributed to another path. build-host
 /// `cargo:warning` notes (`warning: myapp@0.1.0: ...`) match none of these —
 /// deliberately, they are build-host noise.
 ///

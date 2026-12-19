@@ -752,23 +752,26 @@ fn add_dependencies(github_repo: Option<&String>, branch: &str) -> Result<()> {
         }
     }
 
-    // Add vergen as a build dependency
-    println!("Adding vergen build dependency...");
-    let mut vergen_cmd = ProcessCommand::new("cargo");
-    vergen_cmd
+    // Add cja-build as a build dependency (git SHA build info only)
+    println!("Adding cja-build build dependency...");
+    let mut build_cmd = ProcessCommand::new("cargo");
+    build_cmd
         .arg("add")
         .arg("--build")
-        .arg("vergen@8")
-        .arg("-F")
-        .arg("build,git,gitcl");
+        .arg("cja-build")
+        .arg("--git")
+        .arg(repo)
+        .arg("--branch")
+        .arg(branch)
+        .arg("--no-default-features");
 
-    let output = vergen_cmd
+    let output = build_cmd
         .output()
-        .context("Failed to add vergen build dependency")?;
+        .context("Failed to add cja-build build dependency")?;
 
     if !output.status.success() {
         eprintln!(
-            "Warning: Failed to add vergen: {}",
+            "Warning: Failed to add cja-build: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -881,7 +884,7 @@ maud = {{ version = "0.27", features = ["axum"] }}
 async-trait = "0.1"
 
 [build-dependencies]
-vergen = {{ version = "8", features = ["build", "git", "gitcl"] }}
+cja-build = {{ git = "{repo}", branch = "{branch}", default-features = false }}
 "#
     )
 }
@@ -898,9 +901,7 @@ const SQLX_TOML: &str = r#"[macros.type-overrides]
 
 /// Generates the `build.rs` content for a new CJA project.
 ///
-/// Creates a build script that uses vergen to embed git and build information
-/// into the compiled binary. This allows the application to report its version
-/// including the git commit hash, similar to how the CJA CLI itself works.
+/// Creates a build script that bakes the git SHA into the compiled binary.
 ///
 /// # Returns
 ///
@@ -909,19 +910,12 @@ const SQLX_TOML: &str = r#"[macros.type-overrides]
 /// # Generated Code
 ///
 /// The build script:
-/// - Uses vergen's `EmitBuilder` to capture build and git metadata
-/// - Emits environment variables like `VERGEN_GIT_SHA` that can be used at runtime
-/// - Follows the same pattern as the CJA CLI's own build.rs
+/// - Calls `cja_build::emit_build_info()`, which resolves `GIT_SHA` from the
+///   environment (Docker build arg), then git, then `"unknown"`
+/// - The app reads the result with `cja::build_info!()`
 fn generate_build_rs() -> String {
-    r"use vergen::EmitBuilder;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    EmitBuilder::builder()
-        .all_build()
-        .all_git()
-        .emit()?;
-
-    Ok(())
+    r"fn main() {
+    cja_build::emit_build_info();
 }
 "
     .to_string()
@@ -1077,12 +1071,11 @@ impl AppState {
 
 impl cja::app_state::AppState for AppState {
     fn version(&self) -> &'static str {
-        concat!(
-            env!("CARGO_PKG_VERSION"),
-            " (",
-            env!("VERGEN_GIT_SHA"),
-            ")"
-        )
+        cja::build_info!().version
+    }
+
+    fn git_sha(&self) -> &'static str {
+        cja::build_info!().git_sha
     }
 
     fn db(&self) -> &sqlx::PgPool {
@@ -1123,6 +1116,7 @@ struct Home;
 fn routes(app_state: AppState) -> axum::Router {
     axum::Router::new()
         .typed_get(root)
+        .merge(cja::server::health_router::<AppState>())
         .with_state(app_state)
 }
 
@@ -1510,6 +1504,9 @@ mod tests {
         );
         assert!(tasks.contains("    supervisor.run().await\n}"));
         assert!(main_rs.contains("Supervisor::new(ShutdownBudget::from_env())"));
+        assert!(main_rs.contains("cja::build_info!().version"));
+        assert!(main_rs.contains("cja::build_info!().git_sha"));
+        assert!(main_rs.contains(".merge(cja::server::health_router::<AppState>())"));
         assert!(main_rs.contains("cja::jobs::worker::job_worker("));
         assert!(main_rs.contains("cja::impl_job_registry!(crate::AppState, ExampleJob)"));
         assert!(main_rs.contains("impl Job<crate::AppState> for ExampleJob"));
@@ -1535,5 +1532,11 @@ mod tests {
         assert!(
             custom.contains(r#"cja = { git = "https://github.com/coreyja/cja", branch = "dev" }"#)
         );
+        assert!(toml.contains(
+            r#"cja-build = { git = "https://github.com/coreyja/cja", branch = "main", default-features = false }"#
+        ));
+        assert!(custom.contains(
+            r#"cja-build = { git = "https://github.com/coreyja/cja", branch = "dev", default-features = false }"#
+        ));
     }
 }
