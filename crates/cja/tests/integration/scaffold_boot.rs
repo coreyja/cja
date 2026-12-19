@@ -25,7 +25,7 @@ cja::impl_job_registry!(crate::common::app::TestAppState, ScaffoldJob);
 
 /// The exact boot sequence a generated app runs, twice (two boots), followed
 /// by a job-worker startup against the same DB. This is DEV-2188's acceptance:
-/// `verify_jobs_schema` must pass on a fresh database.
+/// The worker-start schema contract check (`verify_jobs_schema`) must pass on a fresh database.
 #[tokio::test]
 async fn generated_boot_path_passes_worker_schema_check() {
     let (pool, _guard) = cja::testing::test_db::create_test_database("cja_test_scaffold_")
@@ -56,7 +56,7 @@ async fn generated_boot_path_passes_worker_schema_check() {
     assert!(cron_pauses.is_some(), "cron_pauses never applied");
 
     // Pre-cancel the token: the worker verifies the schema, then exits Ok
-    // without claiming anything (job_worker runs verify_jobs_schema before
+    // without claiming anything (job_worker runs the schema contract check before
     // its loop, worker.rs:780, and the loop's select breaks on a cancelled
     // token). On an unmigrated DB this returns the "jobs schema is missing
     // cja migrations" error instead.

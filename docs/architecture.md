@@ -465,6 +465,21 @@ the merged set on one pinned connection under the boot advisory lock
 (`MIGRATION_LOCK_ID`, try-lock polling). CLI-generated apps and cja.app both
 call `cja::db::connect_and_migrate`. See [the migrations guide](migrations.md).
 
+`cja migrate run|status` (`crates/cli`) does not embed cja's migrations: it
+locates the cja revision the app's `Cargo.lock` pins (`cargo metadata --locked`),
+reads that checkout's `migrations/`, merges it with the app's via
+`cja::db::merge_migrators`, and applies it through `cja::db::migrate_all_with`,
+the same code the boot path uses.
+
+### Schema contract
+
+`crates/cja/src/contract.rs` defines every SQL statement cja runs against its
+tables once (jobs, dead letters, crons, sessions). The runtime code binds those
+constants and `cja::db::check_schema` asks Postgres to *prepare* the same
+constants on one pooled connection, comparing parameter and result types. The
+job worker's startup check, the cron boot probe and `cja migrate status` reuse
+it; `cja-passkey` carries its own copy of the checker for its tables.
+
 Product events are declared through `cja::product_event!`. This explicit boundary
 keeps operational tracing events out of the PostHog capture API. Only declared
 properties plus the reserved `service.name` are sent. Capture uses a bounded

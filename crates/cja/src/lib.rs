@@ -82,6 +82,19 @@
 //! .await?;
 //! ```
 //!
+//! Add one contract test so schema drift fails your CI instead of your deploy:
+//!
+//! ```rust,ignore
+//! #[sqlx::test(migrator = "crate::MIGRATOR")]
+//! async fn schema_contract_passes(pool: sqlx::PgPool) {
+//!     cja::db::check_schema(&pool).await.unwrap();
+//! }
+//! ```
+//!
+//! `cja migrate run` / `cja migrate status` (the `cja` CLI) apply or inspect the
+//! same merged set from the command line, using the cja revision your
+//! `Cargo.lock` pins.
+//!
 //! ### 3. Wire Up `main()`
 //!
 //! [`run`] initializes telemetry, creates the [`tasks::Supervisor`], and flushes
@@ -235,6 +248,8 @@ pub use color_eyre::Result;
 
 pub use maud;
 
+#[cfg(feature = "postgres")]
+pub mod contract;
 #[cfg(feature = "postgres")]
 pub mod db;
 pub mod tasks;

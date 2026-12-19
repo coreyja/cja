@@ -166,15 +166,22 @@ merge cja's set with the app's own; a new framework migration reaches them on
 their next `cargo update`/deploy. `crates/cja.app/migrations/` holds only the
 example app's own migrations. See [the migrations guide](migrations.md).
 
-The `cargo sqlx prepare` database must carry the merged schema. Until DEV-1353
-ships `cja migrate run`, use a fresh disposable database, as
-`.github/workflows/sqlx-check.yml` does:
+The `cargo sqlx prepare` database must carry the merged schema. Use a fresh
+disposable database and `cja migrate run` from the app directory (it applies
+cja's migrations from the locked revision plus the app's own); `cja migrate
+status` is the read-only check. `.github/workflows/sqlx-check.yml` still uses
+`sqlx migrate run`, which remains valid but is the legacy path:
 
 ```bash
-(cd crates/cja && cargo sqlx migrate run)
-(cd crates/cja.app && cargo sqlx migrate run --ignore-missing)
-(cd crates/cja-passport && cargo sqlx migrate run --ignore-missing)
+cargo run -p cja-cli -- migrate run --manifest-path crates/cja.app/Cargo.toml --source crates/cja.app/migrations
+cargo run -p cja-cli -- migrate status --manifest-path crates/cja.app/Cargo.toml --source crates/cja.app/migrations
 ```
+
+### Releasing the CLI
+
+`cja-cli` depends on `cja` (`crates/cli/Cargo.toml`, with a `version` literal
+that must equal `[workspace.package] version`). Bumping the workspace version
+means bumping that literal too, and `cja` must be published before `cja-cli`.
 
 See [Architecture: Migration Locations](architecture.md#migration-locations) for details.
 
