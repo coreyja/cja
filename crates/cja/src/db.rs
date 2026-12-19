@@ -28,6 +28,11 @@
 //! - The app migrator must use the default `_sqlx_migrations` table and no
 //!   `create_schemas`.
 //!
+//! sqlx bump checklist: re-verify the doc-hidden `Migrator::table_name` and
+//! `Migrator::create_schemas` reads, and the `Migrator::run_direct` behavior
+//! (checksum checks in the apply loop, down files skipped, ledger keyed by
+//! version) this design relies on.
+//!
 //! Because `ignore_missing` is on, `sqlx` would only notice a checksum drift in
 //! an *applied* row after applying earlier pending migrations.
 //! [`migrate_all`] therefore validates applied checksums first, so drift is
@@ -421,7 +426,9 @@ mod tests {
             MigrationType::Simple,
             "CREATE TABLE other (id INT);",
         )]);
-        assert!(combined_migrator(&app).is_err());
+        let err = combined_migrator(&app).unwrap_err().to_string();
+        assert!(err.contains("conflicts"), "{err}");
+        assert!(err.contains(&ADD_CRONS.to_string()), "{err}");
     }
 
     #[test]
@@ -459,7 +466,8 @@ mod tests {
             mig(20_990_101_000_000, MigrationType::Simple, "SELECT 1;"),
             mig(20_990_101_000_000, MigrationType::ReversibleUp, "SELECT 1;"),
         ]);
-        assert!(combined_migrator(&app).is_err());
+        let err = combined_migrator(&app).unwrap_err().to_string();
+        assert!(err.contains("two forward migrations"), "{err}");
     }
 
     #[test]
@@ -486,7 +494,8 @@ mod tests {
     fn custom_tracking_table_is_rejected() {
         let mut app = Migrator::with_migrations(vec![]);
         app.dangerous_set_table_name("other");
-        assert!(combined_migrator(&app).is_err());
+        let err = combined_migrator(&app).unwrap_err().to_string();
+        assert!(err.contains("tracking table"), "{err}");
     }
 
     #[test]

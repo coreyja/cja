@@ -16,9 +16,8 @@ The routes are fixed:
 - `GET /auth/native/start?redirect_uri=scheme://callback` — starts iOS OIDC
 - `POST /auth/native/exchange` with `{"code":"..."}` — exchanges one handoff code
 
-Run `cja::db::run_migrations(&pool)` and then
-`cja_passport::run_migrations(&pool)` at boot, followed by app migrations with
-`set_ignore_missing(true)`. Schedule `prune_auth_artifacts(&pool)` alongside
+Run `cja::db::connect_and_migrate(&url, &sqlx::migrate!())` (or `migrate_all`)
+at boot, followed by `cja_passport::run_migrations(&pool)`. Schedule `prune_auth_artifacts(&pool)` alongside
 `cja::server::session::prune`; each request enforces attempt and handoff
 expiration independently of the scheduled cleanup.
 

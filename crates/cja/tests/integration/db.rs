@@ -421,3 +421,28 @@ async fn migrate_all_failure_releases_the_lock() {
     assert_eq!(row.get::<i64, _>("n"), CJA_VERSION_COUNT + 1);
     other.close().await;
 }
+
+#[tokio::test]
+async fn migrate_all_rejects_a_conflicting_app_set_before_touching_the_database() {
+    let (pool, _guard) = test_db().await;
+    let app = Migrator::with_migrations(vec![Migration::new(
+        20_231_210_151_519,
+        "AddJobsTable".into(),
+        MigrationType::Simple,
+        "CREATE TABLE not_jobs (id INT);".into_sql_str(),
+        false,
+    )]);
+
+    let err = migrate_all(&pool, &app).await.unwrap_err().to_string();
+    assert!(err.contains("conflicts"), "{err}");
+    assert!(err.contains("20231210151519"), "{err}");
+
+    let ledger: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('public._sqlx_migrations')::text")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(ledger.is_none(), "ledger must not exist: {ledger:?}");
+    assert_eq!(boot_lock_rows(&pool).await, 0);
+    assert_eq!(any_advisory_rows(&pool).await, 0);
+}

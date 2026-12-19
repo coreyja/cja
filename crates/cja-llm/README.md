@@ -159,7 +159,7 @@ cja-llm = { path = "../crates/cja-llm", features = ["durable"] }
 ```
 
 At boot: build the engine, store it in your `AppState`, run the migrations
-**after** `cja::db::run_migrations`, and register `AdvanceRunJob` — the
+**after** `cja::db::connect_and_migrate` (or `migrate_all`), and register `AdvanceRunJob` — the
 plain struct, no type parameter:
 
 ```rust,no_run

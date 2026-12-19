@@ -180,7 +180,7 @@ sorts deterministically, so fresh databases always replay in version order.
 
 ## 6. The boot lock
 
-`migrate_all` does what the correct apps (arena, cookies, cja.app) do, once:
+`migrate_all` keeps the pinned-connection discipline cookies and cja.app had, and adopts arena's try-lock polling, once:
 
 - one pooled connection, `close_on_drop()`, pinned for the whole run;
 - `pg_try_advisory_lock(MIGRATION_LOCK_ID)` in a polling loop (1s), **not** the
