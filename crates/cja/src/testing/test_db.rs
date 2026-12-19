@@ -184,7 +184,10 @@ where
                 .await;
             return Err(error);
         }
-        let query = format!("DROP DATABASE IF EXISTS {}", quote_identifier(&name));
+        // No `IF EXISTS`: a candidate another reaper already dropped must fail
+        // with SQLSTATE 3D000 instead of succeeding as a no-op, so only the
+        // reaper whose `DROP` actually removed the database reports it.
+        let query = format!("DROP DATABASE {}", quote_identifier(&name));
         let result = sqlx::query(sqlx::AssertSqlSafe(query))
             .execute(&mut *connection)
             .await;
@@ -195,6 +198,7 @@ where
         match result {
             Ok(_) => dropped.push(name),
             Err(error) if is_database_in_use(&error) => {}
+            Err(error) if is_missing_database(&error) => {}
             Err(error) => {
                 return Err(error).wrap_err_with(|| format!("failed to reap test database {name}"));
             }
@@ -374,6 +378,10 @@ fn escape_like(value: &str) -> String {
         .replace('_', r"\_")
 }
 
+fn is_missing_database(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Database(error) if error.code().as_deref() == Some("3D000"))
+}
+
 fn is_database_in_use(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(error) if error.code().as_deref() == Some("55006"))
 }
@@ -536,6 +544,109 @@ mod tests {
         );
         held.lock().await.take();
         cleanup_database(&admin_options, &name).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exactly_one_reaper_reports_a_concurrently_dropped_database() {
+        let options = database_options().unwrap();
+        let admin_options = options.clone().database("postgres");
+        let admin = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(admin_options.clone())
+            .await
+            .unwrap();
+        let prefix = format!("r{}_", &Uuid::new_v4().simple().to_string()[..8]);
+        // `anchor` sorts before `shared`, so every reaper visits the anchor
+        // first.
+        let anchor = format!("{prefix}1_{}", Uuid::new_v4().simple());
+        let shared = format!("{prefix}2_{}", Uuid::new_v4().simple());
+        for name in [&anchor, &shared] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE DATABASE {}",
+                quote_identifier(name)
+            )))
+            .execute(&admin)
+            .await
+            .unwrap();
+        }
+
+        // Reaper B lists both candidates, locks the anchor, and parks in its
+        // `before_drop` hook for the anchor — still holding the anchor's
+        // advisory lock — until reaper A has finished.
+        let (b_hooked_tx, b_hooked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (a_done_tx, a_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut b_hooked = Some(b_hooked_tx);
+        let mut a_done = Some(a_done_rx);
+        let b_hook = move || {
+            let b_hooked = b_hooked.take();
+            let a_done = a_done.take();
+            async move {
+                if let Some(b_hooked) = b_hooked {
+                    let _ = b_hooked.send(());
+                }
+                if let Some(a_done) = a_done {
+                    a_done
+                        .await
+                        .map_err(|error| eyre!("reaper A ended without signaling: {error}"))?;
+                }
+                Ok(())
+            }
+        };
+        let b_admin = admin.clone();
+        let b_prefix = prefix.clone();
+        let reaper_b = tokio::spawn(async move {
+            reap_stale_test_databases_with_hook(
+                &b_admin,
+                &b_prefix,
+                SystemTime::now(),
+                Duration::ZERO,
+                b_hook,
+            )
+            .await
+        });
+
+        // Start reaper A only once reaper B holds the anchor's advisory lock:
+        // A skips the anchor (lock held by B), drops `shared` for real, and
+        // reports exactly that drop.
+        b_hooked_rx
+            .await
+            .expect("reaper B reached its before_drop hook for the anchor");
+        let a_admin = admin.clone();
+        let a_prefix = prefix.clone();
+        let reaper_a = tokio::spawn(async move {
+            let dropped =
+                reap_stale_test_databases(&a_admin, &a_prefix, SystemTime::now(), Duration::ZERO)
+                    .await;
+            let _ = a_done_tx.send(());
+            dropped
+        });
+
+        // Reaper B resumes only after A finished, so B reaches the shared
+        // candidate only after A already dropped it.
+        let b_dropped = reaper_b.await.unwrap().unwrap();
+        let a_dropped = reaper_a.await.unwrap().unwrap();
+
+        let reports = b_dropped
+            .iter()
+            .chain(a_dropped.iter())
+            .filter(|name| **name == shared)
+            .count();
+        assert_eq!(
+            reports, 1,
+            "the concurrently dropped candidate must be reported by exactly one reaper (B: {b_dropped:?}, A: {a_dropped:?})"
+        );
+        assert_eq!(a_dropped, vec![shared.clone()]);
+        assert_eq!(b_dropped, vec![anchor.clone()]);
+        assert!(!database_exists(&admin, &anchor).await);
+        assert!(!database_exists(&admin, &shared).await);
+    }
+
+    async fn database_exists(admin: &PgPool, name: &str) -> bool {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
+            .bind(name)
+            .fetch_one(admin)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
