@@ -65,6 +65,7 @@ cron/
 server/
   mod.rs           — run_server(), middleware stack (request-user + tracing + cookies)
   app.rs           — App: default router + per-host routers, host dispatch
+  error.rs         — standard ServerError/ApiError (HTML + JSON, opaque 500 bodies)
   routes.rs        — Typed routes: TypedPath derive (cja-macros) + RouterExt/WithQueryParams re-exports (axum-extra typed-routing)
   cookies/
     cookie_key.rs  — CookieKey (from COOKIE_KEY env or auto-generated)

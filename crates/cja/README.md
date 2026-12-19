@@ -336,6 +336,7 @@ Notes:
 | `JOBS_DISABLED` | No | `false` | Set to `"true"` to skip starting the job worker |
 | `CRON_DISABLED` | No | `false` | Set to `"true"` to skip starting the cron worker |
 | `RUST_LOG` | No | `info` | Tracing filter directive |
+| `CJA_ERROR_DETAIL` | No | off | `true`/`1`/`on` enables the HTTP error detail view (full cause chain in responses). Development only. Read once at boot with `cja::server::error::error_detail_from_env()` |
 | `CJA_SHUTDOWN_JOB_DRAIN_SECS` | No | `1` | How long an in-flight job may run after a shutdown signal before it is dropped and unlocked. Invalid values warn and use the default |
 | `CJA_SHUTDOWN_EXIT_GRACE_SECS` | No | `500ms when unset; whole seconds when set` | Extra time for tasks to exit after the job drain. Drain + grace + the telemetry flush (`TelemetryShutdownHandle::shutdown`, up to 3s when a sink is stalled) must fit the platform's kill window (Cloud Run 10s fixed, Fly 5s default). Invalid values warn and use the default |
 | `JSON_LOGS` | No | — | If set, outputs JSON logs instead of tree format |
@@ -510,6 +511,27 @@ elapsed-time cadence.
 If a cron job takes longer to run than its scheduling interval, the queue grows unbounded (no built-in deduplication). For example, a 60s interval with a 20min runtime means ~1 new queued job per minute. Mitigations: increase the interval, add job-level deduplication, or use timeouts.
 
 When a cron job's logic depends on the interval (e.g., "process N items per run"), define the interval as a `pub const` and import it in the job implementation to prevent calculation drift.
+
+## HTTP errors
+
+`cja::server::error` provides `ServerError` (HTML) and `ApiError` (JSON `{"error": "..."}`), both eyre-backed with opaque 5xx bodies. Apps migrating ad-hoc error helpers should prefer this module; `cja.app` is the reference migration.
+
+```rust
+use axum::http::StatusCode;
+use cja::server::error::{ResultExt, ServerError};
+
+async fn show(/* ... */) -> Result<impl IntoResponse, ServerError> {
+    let post = load_post().await.with_status(StatusCode::NOT_FOUND)?;
+    // ...
+}
+```
+
+- Bare `?` converts any `Into<Report>` error into a 500 (`From<E>`). `.with_status(status)` / `.with_redirect(location)` (via `ResultExt`, plus `with_api_status` / `with_api_redirect` for `ApiError`) or the associated constructors pick a specific status or redirect. Both types take `.detail(bool)`.
+- Logging: the full cause chain (`{:#}`) is logged once at `into_response`. 4xx at `debug`, 5xx at `error`. Redirects log at `debug` with status and chain but never the `Location` (it may carry auth codes or state). Keep secrets out of reports.
+- Status normalization: 400–599 is preserved (503 stays 503 with a "503 Service Unavailable" page); anything else becomes 500. Every body response carries `Cache-Control: no-store`; redirects carry no body and no `no-store`.
+- 5xx bodies never include error text: `{"error":"internal server error"}` / "Something went wrong.". 4xx bodies carry the outermost error message (first line), not the chain. Pass `eyre!("post not found")` or `.wrap_err("post not found")` for client-facing text; a raw `sqlx::Error` renders `no rows returned by a query...`-style text, so wrap it.
+- `with_redirect("/login")` yields 303 + `Location` and no body. A location that cannot be a header value renders an opaque 500 with no `Location` instead.
+- `CJA_ERROR_DETAIL=true|1|on` enables a detail view that renders the full cause chain (HTML `<pre>`, JSON `detail` field). **Development only.** Read it once at boot with `cja::server::error::error_detail_from_env()`, store it in your app state, and thread it with `.detail(state.error_detail)`; do not read it per request or in a static.
 
 ## Server
 
