@@ -1,3 +1,5 @@
+#[cfg(feature = "postgres")]
+mod contract;
 #[cfg(feature = "cron")]
 mod cron_resilience;
 #[cfg(feature = "cron")]

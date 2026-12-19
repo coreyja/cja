@@ -14,7 +14,9 @@
 //!
 //! `crates/cja/migrations/` is the only source of truth. [`combined_migrator`]
 //! merges cja's embedded set with the app's into ONE `Migrator` with one
-//! deterministic version ordering:
+//! deterministic version ordering ([`merge_migrators`] does the same for an
+//! explicit cja set, and [`migrate_all_with`] applies an already-merged one;
+//! `cja migrate run` uses both with the cja revision the app's lockfile pins):
 //!
 //! - Entries are grouped by version. Each side may contribute at most one
 //!   forward migration (`Simple` / `ReversibleUp`) and at most one down
@@ -54,6 +56,12 @@
 //! (`PgBouncer`, Neon pooled endpoints): point [`connect_and_migrate`] at a
 //! direct endpoint.
 //!
+//! # Schema contract
+//!
+//! [`check_schema`] asks Postgres to prepare every statement cja runs against its
+//! tables and compares parameter and result types; see the `contract` module and
+//! `docs/migrations.md`. Call it from one `#[sqlx::test]` so drift fails CI.
+//!
 //! # Tests
 //!
 //! `#[sqlx::test]` only sees the combined set through a `&'static Migrator`; see
@@ -69,6 +77,18 @@ use sqlx::migrate::{Migration, Migrator};
 /// arena and hookstream already use, so mixed-version fleets sharing one
 /// database serialize (advisory locks are database-scoped). `cookies` and
 /// `bookworm` predate it — see `docs/migrations.md`.
+/// The cja crate version this binary was compiled from (diagnostic only).
+pub const CJA_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The exact bytes of the schema contract definition (`src/contract.rs`) this
+/// binary was compiled with. `cja migrate status` compares them with the
+/// locked cja checkout's file before trusting its contract check.
+pub const CONTRACT_SOURCE: &[u8] = include_bytes!("contract.rs");
+
+pub use crate::contract::{
+    ContractError, ContractProblem, ContractStatement, Group, check_schema, check_schema_for,
+};
+
 pub const MIGRATION_LOCK_ID: i64 = 0xDB_DB_DB_DB_DB_DB_DB;
 
 const MIGRATION_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -90,6 +110,19 @@ fn describe(m: &Migration) -> String {
 /// forward (or two down) migrations from one side at one version, differing
 /// copies of the same version, or a down migration with no forward.
 pub fn combined_migrator(app: &Migrator) -> crate::Result<Migrator> {
+    merge_migrators(&sqlx::migrate!("./migrations"), app)
+}
+
+/// Merge an explicit cja migration set with `app`'s into one migrator.
+///
+/// [`combined_migrator`] is this with cja's embedded set. The `cja migrate`
+/// CLI passes the set it read from the app's locked cja checkout; tests may
+/// pass fixtures. Same merge contract as [`combined_migrator`].
+///
+/// # Errors
+///
+/// Same as [`combined_migrator`].
+pub fn merge_migrators(cja_set: &Migrator, app: &Migrator) -> crate::Result<Migrator> {
     if app.table_name != "_sqlx_migrations" {
         bail!(
             "app migrator uses tracking table {:?}; cja requires `_sqlx_migrations`",
@@ -100,11 +133,10 @@ pub fn combined_migrator(app: &Migrator) -> crate::Result<Migrator> {
         bail!("app migrator sets create_schemas, which cja's combined migrator does not support");
     }
 
-    let cja_set = sqlx::migrate!("./migrations");
     let mut forward: BTreeMap<i64, Pair> = BTreeMap::new();
     let mut down: BTreeMap<i64, Pair> = BTreeMap::new();
 
-    for (is_app, set) in [(false, &cja_set), (true, app)] {
+    for (is_app, set) in [(false, cja_set), (true, app)] {
         for m in set.iter() {
             let map = if m.migration_type.is_down_migration() {
                 &mut down
@@ -202,7 +234,18 @@ macro_rules! combined_migrator {
 /// released and the connection closed on every path.
 pub async fn migrate_all(db_pool: &sqlx::PgPool, app_migrator: &Migrator) -> crate::Result<()> {
     let migrator = combined_migrator(app_migrator)?;
+    migrate_all_with(db_pool, &migrator).await
+}
 
+/// Apply an already-merged migrator (see [`merge_migrators`]) under the boot
+/// advisory lock. [`migrate_all`] is `combined_migrator` + this; the
+/// `cja migrate run` CLI uses it with the locked cja revision's set. The lock
+/// discipline lives only here.
+///
+/// # Errors
+///
+/// Same as [`migrate_all`] minus merge conflicts.
+pub async fn migrate_all_with(db_pool: &sqlx::PgPool, migrator: &Migrator) -> crate::Result<()> {
     let mut conn = db_pool.acquire().await?;
     conn.close_on_drop();
 
@@ -224,9 +267,9 @@ pub async fn migrate_all(db_pool: &sqlx::PgPool, app_migrator: &Migrator) -> cra
     }
 
     let migration_result: crate::Result<()> = async {
-        preflight_applied_checksums(&mut conn, &migrator).await?;
-        log_pending(&mut conn, &migrator).await;
-        run_merged(&mut conn, &migrator).await?;
+        preflight_applied_checksums(&mut conn, migrator).await?;
+        log_pending(&mut conn, migrator).await;
+        run_merged(&mut conn, migrator).await?;
         Ok(())
     }
     .await;

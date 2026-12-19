@@ -10,7 +10,7 @@
 //! - **Full-Stack Project Generation**: Creates complete CJA applications with HTTP server, database integration, and optional background processing
 //! - **Feature Flags**: Opt-out of specific features (`--no-jobs`, `--no-cron`, `--no-sessions`) for minimal deployments
 //! - **Smart Defaults**: All features enabled by default, with intelligent dependency handling
-//! - **Database Migrations**: `cja::db::connect_and_migrate` merges cja's and the app's migrations and runs them under the boot lock; no migration files are copied (apps that keep their own copies use `cja sync-migrations`)
+//! - **Database Migrations**: `cja::db::connect_and_migrate` merges cja's and the app's migrations and runs them under the boot lock; no migration files are copied (apps that keep their own copies use `cja sync-migrations`); `cja migrate run|status` applies or inspects the same merged set from the command line, using the cja revision the app's `Cargo.lock` pins
 //! - **Production Ready**: Generated projects include proper error handling, logging, and configuration
 //!
 //! ## Quick Start
@@ -77,8 +77,11 @@
 use anyhow::{Context, Result};
 use clap::{Arg, Command};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
+
+mod locked;
+mod migrate;
 
 /// Main entry point for the CJA CLI application.
 ///
@@ -208,8 +211,57 @@ fn build_cli() -> Command {
                         .long("dry-run")
                         .help("Show what would be copied without actually copying")
                         .action(clap::ArgAction::SetTrue),
+                )
+                .arg(manifest_path_arg()),
+        )
+        .subcommand(
+            Command::new("migrate")
+                .about("Run or inspect the merged cja + app migrations (dev/CI surface)")
+                .subcommand_required(true)
+                .arg_required_else_help(true)
+                .subcommand(
+                    migrate_args(Command::new("run")).about(
+                        "Apply cja's migrations (from the app's locked cja revision) plus the \
+                         app's own migrations from --source (default: migrations under the \
+                         selected package or virtual root; explicit paths resolve from the \
+                         current directory), as one merged set. Points at a direct Postgres \
+                         endpoint (`DATABASE_URL` or `--database-url`).",
+                    ),
+                )
+                .subcommand(
+                    migrate_args(Command::new("status")).about(
+                        "Read-only report: pending/applied/drifted/dirty migrations and the \
+                         schema contract (verified, failed, or a nonzero unverified result). \
+                         Never writes.",
+                    ),
                 ),
         )
+}
+
+fn manifest_path_arg() -> Arg {
+    Arg::new("manifest-path")
+        .long("manifest-path")
+        .value_name("CARGO_TOML")
+        .value_parser(clap::value_parser!(PathBuf))
+        .help("Select the app package whose locked cja to use (needed when a workspace resolves more than one cja)")
+}
+
+fn migrate_args(command: Command) -> Command {
+    command
+        .arg(
+            Arg::new("database-url")
+                .long("database-url")
+                .value_name("URL")
+                .help("Database to use (default: the DATABASE_URL environment variable)"),
+        )
+        .arg(
+            Arg::new("source")
+                .long("source")
+                .value_name("DIR")
+                .value_parser(clap::value_parser!(PathBuf))
+                .help("The app's migrations directory (default: migrations under the app package)"),
+        )
+        .arg(manifest_path_arg())
 }
 
 fn main() -> Result<()> {
@@ -263,7 +315,21 @@ fn main() -> Result<()> {
         }
         Some(("sync-migrations", sub_matches)) => {
             let dry_run = sub_matches.get_flag("dry-run");
-            sync_migrations(dry_run)?;
+            let manifest_path = sub_matches.get_one::<PathBuf>("manifest-path");
+            sync_migrations(dry_run, manifest_path.map(PathBuf::as_path))?;
+        }
+        Some(("migrate", sub_matches)) => {
+            let (mode, sub) = match sub_matches.subcommand() {
+                Some(("run", sub)) => (migrate::Mode::Run, sub),
+                Some(("status", sub)) => (migrate::Mode::Status, sub),
+                _ => unreachable!("Subcommand required"),
+            };
+            let args = migrate::Args {
+                database_url: sub.get_one::<String>("database-url").cloned(),
+                source: sub.get_one::<PathBuf>("source").cloned(),
+                manifest_path: sub.get_one::<PathBuf>("manifest-path").cloned(),
+            };
+            std::process::exit(migrate::execute(mode, &args));
         }
         _ => unreachable!("Subcommand required"),
     }
@@ -280,6 +346,7 @@ fn main() -> Result<()> {
 /// # Arguments
 ///
 /// * `dry_run` - If true, shows what would be copied without actually copying
+/// * `manifest_path` - Optional app `Cargo.toml` selecting which locked cja to use
 ///
 /// # Returns
 ///
@@ -294,12 +361,17 @@ fn main() -> Result<()> {
 /// - CJA crate's migrations directory doesn't exist
 /// - Unable to create migrations directory
 /// - File copying fails
-fn sync_migrations(dry_run: bool) -> Result<()> {
+fn sync_migrations(dry_run: bool, manifest_path: Option<&Path>) -> Result<()> {
     // Check if we're in a Cargo project
-    let cargo_toml_path = Path::new("Cargo.toml");
+    let cargo_toml_path = manifest_path.unwrap_or_else(|| Path::new("Cargo.toml"));
     if !cargo_toml_path.exists() {
         anyhow::bail!("No Cargo.toml found. Please run this command in a Rust project directory.");
     }
+
+    // Find the app's LOCKED cja (same discovery as `cja migrate`) before
+    // touching the filesystem, so a stale lockfile changes nothing.
+    let locked = locked::locate_locked_cja(manifest_path)?;
+    let cja_dir = locked.dir.as_path();
 
     // Create migrations directory if it doesn't exist
     let migrations_dir = Path::new("migrations");
@@ -307,40 +379,6 @@ fn sync_migrations(dry_run: bool) -> Result<()> {
         fs::create_dir(migrations_dir).context("Failed to create migrations directory")?;
         println!("Created migrations directory");
     }
-
-    // Use cargo metadata to find the cja crate
-    let output = ProcessCommand::new("cargo")
-        .args(["metadata", "--format-version=1"])
-        .output()
-        .context("Failed to run cargo metadata")?;
-
-    if !output.status.success() {
-        anyhow::bail!("cargo metadata failed");
-    }
-
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&output.stdout).context("Failed to parse cargo metadata")?;
-
-    // Find the cja package in the dependency graph
-    let packages = metadata["packages"]
-        .as_array()
-        .context("Invalid metadata format")?;
-
-    let cja_package = packages
-        .iter()
-        .find(|p| p["name"].as_str() == Some("cja"))
-        .context(
-            "CJA crate not found in dependencies. Please ensure cja is listed in Cargo.toml",
-        )?;
-
-    let cja_manifest_path = cja_package["manifest_path"]
-        .as_str()
-        .context("Could not find cja manifest path")?;
-
-    // Get the directory containing the manifest
-    let cja_dir = Path::new(cja_manifest_path)
-        .parent()
-        .context("Could not determine cja crate directory")?;
 
     let cja_migrations_dir = cja_dir.join("migrations");
 

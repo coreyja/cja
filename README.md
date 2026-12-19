@@ -43,7 +43,7 @@ impl AppState for App {
 - **[User Guide](crates/cja/README.md)** — Getting started, configuration, usage examples (also renders on crates.io)
 - **[Architecture](docs/architecture.md)** — System design, module tree, database schema, data flow
 - **[Development](docs/development.md)** — Setup, testing, hot reload, migrations
-- **[Migrations](docs/migrations.md)** — `connect_and_migrate`, the merged migrator, test setup, and adopting or rewriting vendored migration copies
+- **[Migrations](docs/migrations.md)** — `connect_and_migrate`, the merged migrator, `cja migrate run|status`, the schema contract check, test setup, and adopting or rewriting vendored migration copies
 - **[Conventions](docs/conventions.md)** — Error handling, tracing, clippy, naming, extensibility patterns
 
 API docs via `cargo doc`:

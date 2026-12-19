@@ -172,17 +172,13 @@ impl VerifiedRegistration {
     pub async fn insert(self, tx: &mut Transaction<'_, Postgres>, name: &str) -> Result<Uuid> {
         let id = URL_SAFE_NO_PAD.encode(self.key.cred_id());
         let json = serde_json::to_value(self.key).wrap_err("encode passkey")?;
-        let result = sqlx::query_scalar(
-            "INSERT INTO passkey_credentials(user_id, credential_id, passkey, name)
-         VALUES($1, $2, $3, $4)
-         RETURNING passkey_id",
-        )
-        .bind(self.handle)
-        .bind(id)
-        .bind(json)
-        .bind(credentials::normalize(name)?)
-        .fetch_one(&mut **tx)
-        .await;
+        let result = sqlx::query_scalar(crate::contract::CREDENTIALS_INSERT)
+            .bind(self.handle)
+            .bind(id)
+            .bind(json)
+            .bind(credentials::normalize(name)?)
+            .fetch_one(&mut **tx)
+            .await;
         if let Err(sqlx::Error::Database(e)) = &result
             && e.code().as_deref() == Some("23505")
             && e.constraint() == Some("passkey_credentials_credential_id_key")
