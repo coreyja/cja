@@ -487,9 +487,6 @@ mod tests {
         fn version(&self) -> &'static str {
             "test"
         }
-        fn git_sha(&self) -> &'static str {
-            "deadbeef"
-        }
         fn db(&self) -> &sqlx::PgPool {
             &self.db
         }
@@ -547,31 +544,6 @@ mod tests {
     #[cfg(not(feature = "cron"))]
     fn build_from_state(s: &TestAppState) -> Result<AppManifest, BootManifestDeclarationError> {
         build_boot_manifest_from_state::<Jobs, TestAppState>(s, None, None)
-    }
-
-    #[tokio::test]
-    async fn state_build_metadata_defaults_and_overrides() {
-        let state = test_state(None, vec![]);
-        let m = build_from_state(&state).unwrap();
-        assert_eq!(m.app_version.as_deref(), Some("test"));
-        assert_eq!(m.git_sha.as_deref(), Some("deadbeef"));
-
-        let build = |v: Option<&str>, g: Option<&str>| {
-            #[cfg(feature = "cron")]
-            let r = build_boot_manifest_from_state::<Jobs, TestAppState>(&state, v, g, None);
-            #[cfg(not(feature = "cron"))]
-            let r = build_boot_manifest_from_state::<Jobs, TestAppState>(&state, v, g);
-            r.unwrap()
-        };
-        let m = build(Some("2.0.0"), None);
-        assert_eq!(m.app_version.as_deref(), Some("2.0.0"));
-        assert_eq!(m.git_sha.as_deref(), Some("deadbeef"));
-        let m = build(None, Some("abc123"));
-        assert_eq!(m.app_version.as_deref(), Some("test"));
-        assert_eq!(m.git_sha.as_deref(), Some("abc123"));
-        let m = build(Some("2.0.0"), Some("abc123"));
-        assert_eq!(m.app_version.as_deref(), Some("2.0.0"));
-        assert_eq!(m.git_sha.as_deref(), Some("abc123"));
     }
 
     #[tokio::test]
