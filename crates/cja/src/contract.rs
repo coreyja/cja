@@ -421,10 +421,15 @@ struct Observed {
 
 impl Observed {
     fn of(info: &sqlx::postgres::PgTypeInfo) -> Self {
-        Self {
-            oid: info.oid().map(|o| o.0),
-            name: info.name().to_owned(),
-        }
+        let oid = info.oid().map(|o| o.0);
+        // SQLx displays built-ins in uppercase. Keep user-defined names intact
+        // above PostgreSQL's reserved OID range (FirstNormalObjectId).
+        let name = if oid.is_some_and(|id| id < 16_384) {
+            info.name().to_ascii_lowercase()
+        } else {
+            info.name().to_owned()
+        };
+        Self { oid, name }
     }
 
     fn render(&self) -> String {
@@ -462,7 +467,7 @@ fn describe_statement(prepared: &sqlx::postgres::PgStatement) -> Described {
 fn is_schema_error(error: &sqlx::Error) -> bool {
     error
         .as_database_error()
-        .and_then(|e| e.code())
+        .and_then(sqlx::error::DatabaseError::code)
         .is_some_and(|code| code.starts_with("42"))
 }
 
@@ -484,17 +489,16 @@ fn compare(stmt: &'static ContractStatement, described: &Described) -> Vec<Contr
                     stmt.params.len(),
                     actual.len()
                 ));
-            } else {
-                for (i, (want, got)) in stmt.params.iter().zip(actual).enumerate() {
-                    if got.oid != Some(want.oid()) {
-                        problem(format!(
-                            "parameter ${}: expected {} (OID {}), got {}",
-                            i + 1,
-                            want.name(),
-                            want.oid(),
-                            got.render()
-                        ));
-                    }
+            }
+            for (i, (want, got)) in stmt.params.iter().zip(actual).enumerate() {
+                if got.oid != Some(want.oid()) {
+                    problem(format!(
+                        "parameter ${}: expected {} (OID {}), got {}",
+                        i + 1,
+                        want.name(),
+                        want.oid(),
+                        got.render()
+                    ));
                 }
             }
         }
@@ -506,21 +510,21 @@ fn compare(stmt: &'static ContractStatement, described: &Described) -> Vec<Contr
             stmt.results.len(),
             described.columns.len()
         ));
-    } else {
-        for (i, (want, (name, got))) in stmt.results.iter().zip(&described.columns).enumerate() {
-            if name != want.name {
-                problem(format!(
-                    "column {i}: expected name {}, got {name}",
-                    want.name
-                ));
-            } else if got.oid != Some(want.expected.oid()) {
-                problem(format!(
-                    "column {i} ({name}): expected {} (OID {}), got {}",
-                    want.expected.name(),
-                    want.expected.oid(),
-                    got.render()
-                ));
-            }
+    }
+    for (i, (want, (name, got))) in stmt.results.iter().zip(&described.columns).enumerate() {
+        if name != want.name {
+            problem(format!(
+                "column {i}: expected name {}, got {name}",
+                want.name
+            ));
+        }
+        if got.oid != Some(want.expected.oid()) {
+            problem(format!(
+                "column {i} ({name}): expected {} (OID {}), got {}",
+                want.expected.name(),
+                want.expected.oid(),
+                got.render()
+            ));
         }
     }
     problems
@@ -817,6 +821,32 @@ mod tests {
             panic!("expected mismatch");
         };
         assert!(problems[0].problem.starts_with("parameter $1"));
+    }
+
+    #[test]
+    fn count_mismatches_do_not_hide_parameter_column_or_name_errors() {
+        let wrong_type = Observed {
+            oid: Some(TypeHint::Bool.oid()),
+            name: "bool".into(),
+        };
+        let described = Described {
+            params: Some(vec![wrong_type.clone()]),
+            columns: vec![("wrong_name".into(), wrong_type)],
+        };
+        let problems = compare(stmt("jobs.claim"), &described);
+        assert_eq!(problems.len(), 5, "{problems:?}");
+        for detail in [
+            "parameters",
+            "parameter $1",
+            "result columns",
+            "expected name",
+            "column 0 (wrong_name)",
+        ] {
+            assert!(
+                problems.iter().any(|p| p.problem.contains(detail)),
+                "{detail}: {problems:?}"
+            );
+        }
     }
 
     #[test]

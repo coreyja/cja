@@ -222,9 +222,7 @@ fn build_cli() -> Command {
                 .subcommand(
                     migrate_args(Command::new("run")).about(
                         "Apply cja's migrations (from the app's locked cja revision) plus the \
-                         app's own migrations from --source (default: migrations under the \
-                         selected package or virtual root; explicit paths resolve from the \
-                         current directory), as one merged set. Points at a direct Postgres \
+                         app's own migrations as one merged set. Points at a direct Postgres \
                          endpoint (`DATABASE_URL` or `--database-url`).",
                     ),
                 )
@@ -259,7 +257,7 @@ fn migrate_args(command: Command) -> Command {
                 .long("source")
                 .value_name("DIR")
                 .value_parser(clap::value_parser!(PathBuf))
-                .help("The app's migrations directory (default: migrations under the app package)"),
+                .help("Override the app's migrations directory relative to the current directory. Defaults to sqlx.toml's migrate.migrations-dir or migrations/ under the selected package or virtual root."),
         )
         .arg(manifest_path_arg())
 }

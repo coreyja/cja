@@ -143,17 +143,36 @@ pub fn resolve_locked_cja(
             let base = by_id[id]["manifest_path"]
                 .as_str()
                 .and_then(|m| Path::new(m).parent())
-                .map_or_else(|| workspace_root.clone(), Path::to_path_buf);
+                .map_or(workspace_root, Path::to_path_buf);
             (vec![id], base)
         }
-        None => (members.clone(), workspace_root.clone()),
+        None => (members, workspace_root),
     };
 
+    let only = reachable_cja(&roots, &by_id, &deps_of)?;
+    let dir = Path::new(&only.manifest_path)
+        .parent()
+        .context("Could not determine cja crate directory")?
+        .to_path_buf();
+    Ok(LockedCja {
+        dir,
+        version: only.version,
+        source: only.source,
+        package_id: only.package_id,
+        app_base,
+    })
+}
+
+fn reachable_cja(
+    roots: &[&str],
+    by_id: &BTreeMap<&str, &Value>,
+    deps_of: &BTreeMap<&str, Vec<&str>>,
+) -> Result<Candidate> {
     // Dependency closure per root; collect cja nodes.
     let mut candidates: BTreeMap<String, Candidate> = BTreeMap::new();
-    for root in &roots {
+    for &root in roots {
         let mut seen: BTreeSet<&str> = BTreeSet::new();
-        let mut queue: VecDeque<&str> = VecDeque::from([*root]);
+        let mut queue: VecDeque<&str> = VecDeque::from([root]);
         while let Some(id) = queue.pop_front() {
             if !seen.insert(id) {
                 continue;
@@ -171,9 +190,9 @@ pub fn resolve_locked_cja(
                         members: Vec::new(),
                     });
                 let member_name = by_id
-                    .get(*root)
+                    .get(root)
                     .and_then(|p| p["name"].as_str())
-                    .unwrap_or(*root)
+                    .unwrap_or(root)
                     .to_owned();
                 if !entry.members.contains(&member_name) {
                     entry.members.push(member_name);
@@ -188,12 +207,7 @@ pub fn resolve_locked_cja(
     let describe_roots = || {
         roots
             .iter()
-            .map(|id| {
-                by_id
-                    .get(*id)
-                    .and_then(|p| p["name"].as_str())
-                    .unwrap_or(*id)
-            })
+            .map(|&id| by_id.get(id).and_then(|p| p["name"].as_str()).unwrap_or(id))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -226,17 +240,7 @@ pub fn resolve_locked_cja(
         bail!(message);
     }
 
-    let dir = Path::new(&only.manifest_path)
-        .parent()
-        .context("Could not determine cja crate directory")?
-        .to_path_buf();
-    Ok(LockedCja {
-        dir,
-        version: only.version,
-        source: only.source,
-        package_id: only.package_id,
-        app_base,
-    })
+    Ok(only)
 }
 
 #[cfg(test)]

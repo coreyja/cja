@@ -77,6 +77,8 @@ use sqlx::migrate::{Migration, Migrator};
 /// arena and hookstream already use, so mixed-version fleets sharing one
 /// database serialize (advisory locks are database-scoped). `cookies` and
 /// `bookworm` predate it — see `docs/migrations.md`.
+pub const MIGRATION_LOCK_ID: i64 = 0xDB_DB_DB_DB_DB_DB_DB;
+
 /// The cja crate version this binary was compiled from (diagnostic only).
 pub const CJA_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -88,8 +90,6 @@ pub const CONTRACT_SOURCE: &[u8] = include_bytes!("contract.rs");
 pub use crate::contract::{
     ContractError, ContractProblem, ContractStatement, Group, check_schema, check_schema_for,
 };
-
-pub const MIGRATION_LOCK_ID: i64 = 0xDB_DB_DB_DB_DB_DB_DB;
 
 const MIGRATION_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 

@@ -247,10 +247,14 @@ cja migrate run     # apply cja's migrations (locked revision) + the app's, as o
 cja migrate status  # read-only: pending/applied/drifted/dirty + schema contract
 ```
 
-Flags: `--database-url` (default `DATABASE_URL`; use a direct endpoint),
-`--source <DIR>` (the app's migrations, default `migrations/` under the selected
-package; explicit relative paths resolve from the current directory), and
-`--manifest-path <Cargo.toml>`.
+Use a direct Postgres endpoint via `DATABASE_URL` or `--database-url`.
+The CLI reads `sqlx.toml` from the selected package or virtual root. To change
+the default `migrations/` directory, set `migrations-dir = "./ddl"` under
+`[migrate]`. Include the leading `./` for a single directory name, as
+required by `sqlx::migrate!()`.
+`--source <DIR>` overrides that path and resolves relative to the current
+directory. If the default `migrations/` directory is absent and no path is
+configured, the CLI applies only cja's migrations.
 
 **Locked-revision discovery.** The CLI never embeds cja's migrations. It runs
 `cargo metadata --locked`, walks the resolved dependency graph from the selected
@@ -258,7 +262,7 @@ app package and reads `migrations/` from that cja checkout, so the installed CLI
 version does not matter. A missing or stale `Cargo.lock` is an error (exit 2),
 never an unlocked fallback. In a workspace: `--manifest-path` selects a package;
 otherwise the package whose directory is the current directory; otherwise every
-member (a virtual root uses ONE shared `migrations/` at the workspace root).
+member (a virtual root uses one shared directory at the workspace root).
 If the selected members reach more than one distinct cja package, the CLI lists
 the candidates and refuses; rerun with `--manifest-path` or from the member's
 directory. `cja sync-migrations` uses the same discovery.
@@ -266,7 +270,8 @@ directory. `cja sync-migrations` uses the same discovery.
 **`status` is strictly read-only**: no advisory lock, no DDL, no ledger writes.
 It reports pending versions, checksum drift, successful unrelated (sibling)
 rows (ignored), and every failed (`success = false`) row as dirty, including
-unknown versions, because sqlx refuses to run at all with any dirty row. It
+unknown versions, because sqlx refuses to run at all with any dirty row.
+A known row can be both dirty and drifted. In that case, the CLI reports both. It
 exits 1 on drift, a dirty row, a contract failure or an unverified contract.
 `run` keeps the boot path's refusal: applied-checksum drift stops it before any
 pending DDL runs (section 5). Neither command repairs a ledger.
@@ -278,11 +283,13 @@ unverified` with the reason, never prepares the CLI's own statements, and exits
 1: the authoritative check is the one compiled against the app's locked cja,
 i.e. the app's contract test below. Identity is irrelevant to `run`.
 
-**Limits.** `sqlx.toml` `[migrate] ignored-chars` is not supported (the runtime
-loader would compute different checksums than `sqlx::migrate!()`); the CLI
-refuses (exit 2). Invalid `--source` paths (missing, a file, unreadable) are
-exit 2 before anything is applied. Exit codes: `run` 0/1/2 (ok / execution
-failure / configuration); `status` 0 clean, 1 problems, 2 configuration.
+**Limits.** Like boot, the CLI requires `table-name = "_sqlx_migrations"`
+and an empty `create-schemas` list. The CLI also rejects `ignored-chars`
+because the runtime loader would compute different checksums. These checks
+apply even with `--source`. Both commands exit 2 before connecting if settings are
+invalid or a supplied path fails to resolve to a readable directory.
+`run` exits 0 on success and 1 on execution failure. `status` exits 0 for a
+clean report and 1 for problems.
 
 A CI step: `cja migrate status --database-url "$DATABASE_URL"`.
 

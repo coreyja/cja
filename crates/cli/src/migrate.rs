@@ -85,13 +85,13 @@ fn print_provenance(locked: &LockedCja) {
 
 async fn prepare(args: &Args) -> Result<Prepared> {
     let locked = locate_locked_cja(args.manifest_path.as_deref())?;
-    reject_ignored_chars(&locked.app_base)?;
+    let source = app_source(&locked.app_base, args.source.as_deref())?;
 
     let cja_dir = locked.dir.join("migrations");
     let cja_set = Migrator::new(cja_dir.as_path())
         .await
         .with_context(|| format!("could not load cja's migrations from {}", cja_dir.display()))?;
-    let app_set = load_app_set(args.source.as_deref(), &locked.app_base).await?;
+    let app_set = load_app_set(source.as_deref(), &locked.app_base).await?;
     let merged = db::merge_migrators(&cja_set, &app_set)
         .map_err(|error| anyhow::anyhow!("{error:?}"))
         .context("could not merge cja's migrations with the app's")?;
@@ -108,7 +108,7 @@ async fn prepare(args: &Args) -> Result<Prepared> {
     })
 }
 
-/// The app's own migrations. An explicit `--source` must exist; the implicit
+/// Both configured paths and `--source` must exist. Only the implicit
 /// default `<app_base>/migrations` may be absent (hand-rolled apps).
 async fn load_app_set(source: Option<&Path>, app_base: &Path) -> Result<Migrator> {
     let (path, explicit) = match source {
@@ -145,30 +145,70 @@ async fn load_app_set(source: Option<&Path>, app_base: &Path) -> Result<Migrator
     })
 }
 
-/// `sqlx::migrate!()` applies `[migrate] ignored-chars` from `sqlx.toml`; the
-/// runtime loader this CLI uses does not, so checksums could diverge from the
-/// app's boot path. Refuse rather than record different checksums.
-fn reject_ignored_chars(app_base: &Path) -> Result<()> {
+/// Unlike `sqlx::migrate!()`, the runtime loader ignores `sqlx.toml`. Check
+/// boot's ledger and checksum constraints even when the caller overrides the path.
+fn app_source(app_base: &Path, source: Option<&Path>) -> Result<Option<PathBuf>> {
+    let source = source.map(Path::to_owned);
     let path = app_base.join("sqlx.toml");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(source),
         Err(error) => bail!("cannot read {}: {error}", path.display()),
     };
     let table: toml::Table =
         toml::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))?;
-    if table
-        .get("migrate")
-        .and_then(|migrate| migrate.get("ignored-chars"))
-        .is_some()
+    let Some(migrate) = table.get("migrate") else {
+        return Ok(source);
+    };
+    let migrate = migrate
+        .as_table()
+        .with_context(|| format!("{}: expected a [migrate] table", path.display()))?;
+    if let Some(name) = migrate.get("table-name")
+        && name.as_str() != Some("_sqlx_migrations")
     {
+        bail!(
+            "{} sets migrate.table-name to {name}, but cja requires `_sqlx_migrations`",
+            path.display()
+        );
+    }
+    if let Some(schemas) = migrate.get("create-schemas")
+        && schemas.as_array().map(Vec::len) != Some(0)
+    {
+        bail!(
+            "{}: cja does not support migrate.create-schemas = {schemas}",
+            path.display()
+        );
+    }
+    if migrate.contains_key("ignored-chars") {
         bail!(
             "{} sets `migrate.ignored-chars`, which `cja migrate` does not support (checksums \
              would differ from the app's boot path); use the app's boot path instead",
             path.display()
         );
     }
-    Ok(())
+    if let Some(dir) = migrate.get("migrations-dir") {
+        let dir = Path::new(
+            dir.as_str()
+                .context("migrate.migrations-dir must be a string")?,
+        );
+        if source.is_some() {
+            return Ok(source);
+        }
+        // Match SQLx's macro path resolution against CARGO_MANIFEST_DIR.
+        if dir.is_absolute()
+            || dir
+                .parent()
+                .is_none_or(|parent| parent.as_os_str().is_empty())
+        {
+            bail!(
+                "{}: migrate.migrations-dir `{}` must be package-relative (e.g. './ddl'). Pass --source to override it",
+                path.display(),
+                dir.display()
+            );
+        }
+        return Ok(Some(app_base.join(dir)));
+    }
+    Ok(source)
 }
 
 async fn connect(url: &str) -> Result<PgPool> {
@@ -220,12 +260,14 @@ fn analyze(merged: &Migrator, rows: &[LedgerRow]) -> LedgerReport {
     for (version, checksum, success) in rows {
         if !success {
             report.dirty.push(*version);
-            continue;
         }
         match forward().find(|m| m.version == *version) {
-            Some(m) if m.checksum.as_ref() == checksum.as_slice() => report.applied += 1,
-            Some(m) => report.drifted.push((*version, m.description.to_string())),
-            None => report.siblings += 1,
+            Some(m) if m.checksum.as_ref() != checksum.as_slice() => {
+                report.drifted.push((*version, m.description.to_string()));
+            }
+            Some(_) if *success => report.applied += 1,
+            None if *success => report.siblings += 1,
+            _ => {}
         }
     }
     for m in forward() {
@@ -387,6 +429,16 @@ mod tests {
         assert_eq!(report.siblings, 2);
         assert_eq!(report.dirty, vec![97]);
         assert_eq!(report.pending, vec![(3, "Fixture".to_owned())]);
+    }
+
+    #[test]
+    fn known_failed_version_also_reports_drift() {
+        let report = analyze(&merged(), &[(1, vec![0], false)]);
+        assert_eq!(report.dirty, vec![1]);
+        assert_eq!(report.drifted, vec![(1, "Fixture".to_owned())]);
+        assert_eq!(report.applied, 0);
+        assert_eq!(report.siblings, 0);
+        assert!(report.pending.iter().all(|(v, _)| *v != 1));
     }
 
     #[test]

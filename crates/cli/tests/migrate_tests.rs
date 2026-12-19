@@ -171,7 +171,6 @@ async fn run_uses_the_locked_cja_migrations_not_the_clis_own() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn workspace_with_one_shared_cja_runs_from_the_virtual_root() {
-    let (pool, _guard, url) = scratch().await;
     let tmp = TempDir::new().unwrap();
     stub(
         tmp.path(),
@@ -191,9 +190,50 @@ async fn workspace_with_one_shared_cja_runs_from_the_virtual_root() {
     app_package(&ws.join("b"), "member-b", "../../cja-stub");
     lock(&ws);
 
-    let output = cli(&ws, &url, &["migrate", "run"]);
-    assert!(output.status.success(), "{}", all(&output));
-    assert!(table_exists(&pool, "fixture_locked").await);
+    write(
+        &ws.join("migrations/20271108000001_Root.sql"),
+        "CREATE TABLE root_marker (id int);",
+    );
+    write(
+        &ws.join("a/migrations/20271108000002_Member.sql"),
+        "CREATE TABLE member_marker (id int);",
+    );
+    write(
+        &ws.join("override/20271108000003_Override.sql"),
+        "CREATE TABLE override_marker (id int);",
+    );
+
+    let cases: &[(&[&str], &str)] = &[
+        (&["migrate", "run"], "root_marker"),
+        (
+            &["migrate", "run", "--manifest-path", "a/Cargo.toml"],
+            "member_marker",
+        ),
+        (
+            &[
+                "migrate",
+                "run",
+                "--manifest-path",
+                "a/Cargo.toml",
+                "--source",
+                "override",
+            ],
+            "override_marker",
+        ),
+    ];
+    for &(args, expected) in cases {
+        let (pool, _guard, url) = scratch().await;
+        let output = cli(&ws, &url, args);
+        assert!(output.status.success(), "{}", all(&output));
+        assert!(table_exists(&pool, "fixture_locked").await);
+        for marker in ["root_marker", "member_marker", "override_marker"] {
+            assert_eq!(
+                table_exists(&pool, marker).await,
+                marker == expected,
+                "{args:?} {marker}"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -262,15 +302,19 @@ async fn run_matches_what_a_boot_produces() {
     let tmp = TempDir::new().unwrap();
     let stub_dir = full_stub(tmp.path(), "cja-stub");
     let app = single_app(tmp.path(), &stub_dir);
+    write(
+        &app.join("migrations/20271108000001_AppOnly.sql"),
+        "CREATE TABLE app_only (id int);",
+    );
 
     let output = cli(&app, &url_cli, &["migrate", "run"]);
     assert!(output.status.success(), "{}", all(&output));
-    let booted = cja::db::connect_and_migrate(
-        &url_boot,
-        &cja::sqlx::migrate::Migrator::with_migrations(Vec::new()),
-    )
-    .await
-    .unwrap();
+    let app_set = cja::sqlx::migrate::Migrator::new(app.join("migrations"))
+        .await
+        .unwrap();
+    let booted = cja::db::connect_and_migrate(&url_boot, &app_set)
+        .await
+        .unwrap();
     booted.close().await;
 
     let a = ledger(&via_cli).await;
@@ -283,8 +327,10 @@ async fn run_matches_what_a_boot_produces() {
         "crons",
         "cron_pauses",
         "sessions",
+        "app_only",
     ] {
         assert!(table_exists(&via_cli, table).await, "{table}");
+        assert!(table_exists(&via_boot, table).await, "{table}");
     }
 }
 
@@ -573,6 +619,106 @@ async fn missing_lockfile_is_a_readable_configuration_error() {
         !app.join("migrations").exists(),
         "sync must change nothing on a stale lock"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_ledger_is_refused_like_boot() {
+    let (pool, _guard, url) = scratch().await;
+    let tmp = TempDir::new().unwrap();
+    let stub_dir = full_stub(tmp.path(), "cja-stub");
+    let app = single_app(tmp.path(), &stub_dir);
+    write(
+        &app.join("sqlx.toml"),
+        "[migrate]\ntable-name = 'app_history'\n",
+    );
+    for mode in ["status", "run"] {
+        let output = cli(&app, &url, &["migrate", mode]);
+        assert_eq!(output.status.code(), Some(2), "{}", all(&output));
+        assert!(err(&output).contains("app_history"));
+        assert!(!table_exists(&pool, "_sqlx_migrations").await);
+        assert!(!table_exists(&pool, "jobs").await);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn configured_directory_is_required_and_relative_to_the_selected_package() {
+    let (pool, _guard, url) = scratch().await;
+    let tmp = TempDir::new().unwrap();
+    let stub_dir = full_stub(tmp.path(), "cja-stub");
+    let app = single_app(tmp.path(), &stub_dir);
+    let invoke = |mode: &str| {
+        cli(
+            tmp.path(),
+            &url,
+            &["migrate", mode, "--manifest-path", "app/Cargo.toml"],
+        )
+    };
+    let config = app.join("sqlx.toml");
+    write(
+        &config,
+        "[migrate]\nmigrations-dir = './ddl'\ntable-name = '_sqlx_migrations'\ncreate-schemas = []\n",
+    );
+    for mode in ["status", "run"] {
+        let output = invoke(mode);
+        assert_eq!(output.status.code(), Some(2), "{}", all(&output));
+        assert!(err(&output).contains("ddl"), "{}", all(&output));
+        assert!(!table_exists(&pool, "_sqlx_migrations").await);
+    }
+
+    write(
+        &app.join("ddl/20271108000001_Configured.sql"),
+        "CREATE TABLE configured (id int);",
+    );
+    let status = invoke("status");
+    assert_eq!(status.status.code(), Some(1), "{}", all(&status));
+    assert!(
+        out(&status).contains("20271108000001 Configured"),
+        "{}",
+        all(&status)
+    );
+    assert!(!table_exists(&pool, "configured").await);
+    let run = invoke("run");
+    assert!(run.status.success(), "{}", all(&run));
+    assert!(table_exists(&pool, "configured").await);
+    assert!(table_exists(&pool, "jobs").await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_source_overrides_only_the_configured_directory() {
+    let (pool, _guard, url) = scratch().await;
+    let tmp = TempDir::new().unwrap();
+    let stub_dir = full_stub(tmp.path(), "cja-stub");
+    let app = single_app(tmp.path(), &stub_dir);
+    write(
+        &app.join("other/20271108000001_Other.sql"),
+        "CREATE TABLE other_marker (id int);",
+    );
+    let config = app.join("sqlx.toml");
+    for (key, value) in [
+        ("create-schemas", "['app']"),
+        ("table-name", "'app_history'"),
+    ] {
+        write(&config, &format!("[migrate]\n{key} = {value}\n"));
+        for mode in ["status", "run"] {
+            let output = cli(&app, &url, &["migrate", mode, "--source", "other"]);
+            assert_eq!(output.status.code(), Some(2), "{}", all(&output));
+            assert!(err(&output).contains(key), "{}", all(&output));
+            assert!(!table_exists(&pool, "_sqlx_migrations").await);
+            assert!(!table_exists(&pool, "other_marker").await);
+        }
+    }
+    // SQLx's macro rejects bare names even when the directory exists.
+    write(&config, "[migrate]\nmigrations-dir = 'other'\n");
+    for mode in ["status", "run"] {
+        let output = cli(&app, &url, &["migrate", mode]);
+        assert_eq!(output.status.code(), Some(2), "{}", all(&output));
+        assert!(err(&output).contains("--source"), "{}", all(&output));
+        assert!(!table_exists(&pool, "_sqlx_migrations").await);
+    }
+    write(&config, "[migrate]\nmigrations-dir = './ddl'\n");
+    let run = cli(&app, &url, &["migrate", "run", "--source", "other"]);
+    assert!(run.status.success(), "{}", all(&run));
+    assert!(table_exists(&pool, "other_marker").await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
