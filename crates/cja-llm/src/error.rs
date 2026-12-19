@@ -695,10 +695,9 @@ mod tests {
 
     #[test]
     fn body_limit_marker_classifies_on_the_provider_path() {
-        let err =
-            PromptError::Provider(ProviderError::Http(Arc::new(http_client::Error::instance(
-                TransportError::BodyLimit { cap: 64 },
-            ))));
+        let err = PromptError::Provider(ProviderError::Http(Arc::new(
+            http_client::Error::instance(TransportError::BodyLimit { cap: 64 }),
+        )));
         assert!(matches!(
             Error::from_prompt_error(err),
             Error::ResponseTooLarge { .. }

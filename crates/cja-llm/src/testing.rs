@@ -617,7 +617,10 @@ mod tests {
             message.contains("cja-llm transport body-limit:"),
             "{message}"
         );
-        assert!(!message.contains('q'), "no body bytes in the error: {message}");
+        assert!(
+            !message.contains('q'),
+            "no body bytes in the error: {message}"
+        );
         assert_eq!(fake.requests().len(), 1, "over-cap is terminal");
     }
 
