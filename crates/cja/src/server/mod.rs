@@ -1,5 +1,14 @@
 //! HTTP server built on Axum with cookies and zero-downtime reload.
 //!
+//! # Errors
+//!
+//! [`error::ServerError`] (HTML) and [`error::ApiError`] (JSON `{"error": "..."}`)
+//! are eyre-backed handler errors: bare `?` gives a 500, and
+//! [`error::ResultExt`] adds `.with_status(..)` / `.with_redirect(..)`. 5xx
+//! bodies never include error text (the full cause chain is logged instead);
+//! 4xx bodies carry the error's first line. Read the dev-mode detail flag once
+//! at boot with [`error::error_detail_from_env()`] and thread it via `.detail(..)`.
+//!
 //! # Routes
 //!
 //! Build routes using standard Axum patterns and pass them to [`run_server`]:
@@ -99,6 +108,8 @@ pub mod cookies {
 
 mod app;
 pub use app::App;
+
+pub mod error;
 
 pub mod page;
 
