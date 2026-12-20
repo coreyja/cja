@@ -483,6 +483,24 @@ fn test_new_project_generates_deploy_artifacts() {
         "main",
     );
 
+    // (d) production-like, no override: whatever SHA the CLI binary baked in
+    // (a pushed commit in CI) pins both deps and all five refs consistently.
+    let plain = assert_cmd::Command::cargo_bin("cja")
+        .unwrap()
+        .args(["new", "production"])
+        .env_remove("CJA_CLI_BUILD_SHA_OVERRIDE")
+        .current_dir(temp.path())
+        .assert()
+        .success();
+    let plain_stdout = String::from_utf8_lossy(&plain.get_output().stdout).into_owned();
+    assert!(plain_stdout.contains("calls cja's reusable workflows"));
+    assert!(!plain_stdout.contains("For manual CI adoption"));
+    workflow::assert_production_wiring(
+        &temp.path().join("production"),
+        DEFAULT_REPO,
+        "coreyja/cja",
+    );
+
     // Fork with a trailing .git: Cargo keeps it, the workflow slug drops it.
     let fork = "https://github.com/someone/cja-fork.git";
     new_project(temp.path(), "forked", FIXTURE_SHA, &["--github", fork]);
@@ -534,8 +552,20 @@ fn test_new_project_unsupported_github_url_skips_ci() {
     assert!(stderr.contains("must be an https://github.com/ URL"));
     let stdout = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
     assert!(stdout.contains("For manual CI adoption see coreyja/cja docs/ci.md"));
-    assert!(!stdout.contains("calls cja's reusable workflows"));
-    assert!(!stdout.contains("FLY_DEPLOY_ENABLED"));
+    // No caller claim and no Fly setup instructions either — only the
+    // manual-adoption pointer belongs on the skipped-caller path.
+    for absent in [
+        "calls cja's reusable workflows",
+        "fly launch --no-deploy",
+        "flyctl secrets set",
+        "FLY_DEPLOY_ENABLED",
+        "COOKIE_KEY",
+    ] {
+        assert!(
+            !stdout.contains(absent),
+            "stdout must not mention {absent:?}"
+        );
+    }
 }
 
 #[test]

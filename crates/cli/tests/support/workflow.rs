@@ -55,3 +55,46 @@ pub fn assert_ci(project: &Path, slug: &str, reference: &str) {
     );
     assert!(doc["jobs"]["deploy"].get("if").is_none());
 }
+
+/// Production-like wiring check for a project generated with no SHA
+/// override: the expected ref is not predictable (it is whatever the CLI
+/// binary baked in), so derive it from the manifest's own `cja` pin, require
+/// both dependency pins to agree, then hold the caller's five refs to it.
+/// This is the check that must run *before* any test rewrites the manifest
+/// to path dependencies — the rewrite destroys the pin evidence.
+pub fn assert_production_wiring(project: &Path, repo: &str, slug: &str) {
+    let manifest: toml::Table = fs::read_to_string(project.join("Cargo.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cja = manifest["dependencies"]["cja"].clone();
+    let build = manifest["build-dependencies"]["cja-build"].clone();
+    assert_eq!(cja["git"].as_str(), Some(repo), "dependencies.cja git");
+    assert_eq!(
+        build["git"].as_str(),
+        Some(repo),
+        "build-dependencies.cja-build git"
+    );
+    let key = if cja.get("rev").is_some() {
+        "rev"
+    } else {
+        "branch"
+    };
+    let other = if key == "rev" { "branch" } else { "rev" };
+    let reference = cja[key]
+        .as_str()
+        .unwrap_or_else(|| panic!("dependencies.cja carries no {key}"))
+        .to_owned();
+    for (entry, what) in [
+        (cja, "dependencies.cja"),
+        (build, "build-dependencies.cja-build"),
+    ] {
+        assert_eq!(
+            entry[key].as_str(),
+            Some(reference.as_str()),
+            "{what} {key}"
+        );
+        assert!(entry.get(other).is_none(), "{what} carries a stray {other}");
+    }
+    assert_ci(project, slug, &reference);
+}

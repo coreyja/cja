@@ -1389,6 +1389,36 @@ fn yaml_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// Expand `@KEY@` placeholders in `template` in a single pass over the
+/// *original* text. Values are copied verbatim and never rescanned, so a
+/// value that itself contains placeholder-like text (an explicit branch
+/// named `feature/@DB@`) cannot be rewritten by a later substitution —
+/// which chained `str::replace` calls would do.
+fn render_placeholders(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut pos = 0;
+    while let Some(rel) = template[pos..].find('@') {
+        let start = pos + rel;
+        // Candidate placeholder: the text between this `@` and the next one.
+        let candidate = template[start + 1..]
+            .find('@')
+            .map(|end| &template[start + 1..start + 1 + end]);
+        if let Some(key) = candidate.filter(|key| values.iter().any(|(k, _)| k == key)) {
+            let (_, value) = values.iter().find(|(k, _)| *k == key).unwrap();
+            out.push_str(&template[pos..start]);
+            // Verbatim copy: skip past the closing `@` without scanning the
+            // value, so inserted text is never reinterpreted.
+            out.push_str(value);
+            pos = start + 1 + key.len() + 1;
+        } else {
+            out.push_str(&template[pos..=start]);
+            pos = start + 1;
+        }
+    }
+    out.push_str(&template[pos..]);
+    out
+}
+
 fn generate_ci_yml(slug: &str, source_ref: &str, db_name: &str) -> String {
     let uses =
         |file: &str| yaml_single_quote(&format!("{slug}/.github/workflows/{file}@{source_ref}"));
@@ -1450,13 +1480,24 @@ jobs:
     secrets:
       FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
 "#;
-    template
-        .replace("@FMT@", &uses("rust-fmt.yml"))
-        .replace("@CLIPPY@", &uses("rust-clippy.yml"))
-        .replace("@TEST@", &uses("rust-test-pg.yml"))
-        .replace("@SQLX@", &uses("rust-sqlx-check.yml"))
-        .replace("@DEPLOY@", &uses("fly-deploy.yml"))
-        .replace("@DB@", db_name)
+    let (fmt, clippy, test, sqlx, deploy) = (
+        uses("rust-fmt.yml"),
+        uses("rust-clippy.yml"),
+        uses("rust-test-pg.yml"),
+        uses("rust-sqlx-check.yml"),
+        uses("fly-deploy.yml"),
+    );
+    render_placeholders(
+        template,
+        &[
+            ("FMT", fmt.as_str()),
+            ("CLIPPY", clippy.as_str()),
+            ("TEST", test.as_str()),
+            ("SQLX", sqlx.as_str()),
+            ("DEPLOY", deploy.as_str()),
+            ("DB", db_name),
+        ],
+    )
 }
 
 fn generate_mise_toml(db_dev: &str) -> String {
@@ -1995,7 +2036,7 @@ mod tests {
         BuildScriptMode, DENY_TOML, DepPin, SQLX_TOML, TEMPLATE_RUST_CHANNEL, build_cli,
         generate_cargo_toml, generate_ci_yml, generate_dockerfile, generate_fly_toml,
         generate_main_rs, generate_rust_toolchain_toml, github_slug, is_usable_git_sha,
-        resolve_dep_pin, rev_failure_hint, workflow_ref,
+        render_placeholders, resolve_dep_pin, rev_failure_hint, workflow_ref,
     };
 
     #[test]
@@ -2319,6 +2360,23 @@ mod tests {
             ));
             assert!(doc["jobs"]["deploy"].get("if").is_none());
         }
+    }
+
+    #[test]
+    fn render_placeholders_expands_once_and_passes_literals_through() {
+        // Inserted values are never rescanned: a value containing
+        // placeholder-like text survives verbatim (the scaffold test
+        // `branch_text_is_never_a_template_placeholder` pins this end-to-end
+        // for generate_ci_yml).
+        let out = render_placeholders("a: @A@ b: @B@\n", &[("A", "x@B@y"), ("B", "real")]);
+        assert_eq!(out, "a: x@B@y b: real\n");
+        // Non-placeholder `@` text (cargo-deny@0.22.3) passes through untouched.
+        let out = render_placeholders("run: cargo binstall cargo-deny@0.22.3", &[]);
+        assert_eq!(out, "run: cargo binstall cargo-deny@0.22.3");
+        // Repeated placeholders all expand.
+        assert_eq!(render_placeholders("@X@ @X@", &[("X", "v")]), "v v");
+        // A bare `@` with no matching placeholder is literal.
+        assert_eq!(render_placeholders("a@b", &[("X", "v")]), "a@b");
     }
 
     #[test]

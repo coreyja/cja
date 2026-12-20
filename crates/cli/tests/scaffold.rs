@@ -28,6 +28,28 @@ fn generate(project_parent: &Path, flags: &[&str]) -> PathBuf {
     project_parent.join("myapp")
 }
 
+/// A known-pushed cja commit, used as a deterministic build-SHA override so
+/// generated pins are exactly predictable (see DEV-2224's fixture).
+const FIXTURE_SHA: &str = "acc382c234cbb5e9f8125e065b8fb9f23c6ad6cd";
+const DEFAULT_REPO: &str = "https://github.com/coreyja/cja";
+
+/// Generate with a deterministic build-SHA override: the manifest rev pin and
+/// the caller's five workflow refs are then exactly predictable, so the
+/// wiring can be asserted *before* the checkout rewrite destroys the
+/// evidence (the rewrite replaces both git dependencies with path deps).
+fn generate_pinned(project_parent: &Path, flags: &[&str], override_sha: &str) -> PathBuf {
+    Command::cargo_bin("cja")
+        .unwrap()
+        .arg("new")
+        .arg("myapp")
+        .args(flags)
+        .env("CJA_CLI_BUILD_SHA_OVERRIDE", override_sha)
+        .current_dir(project_parent)
+        .assert()
+        .success();
+    project_parent.join("myapp")
+}
+
 #[test]
 fn generated_project_carries_no_cja_migration_files() {
     let dir = assert_fs::TempDir::new().unwrap();
@@ -204,7 +226,13 @@ fn generated_projects_compile() {
             .map(|(_, flag)| flag)
             .collect();
         let dir = assert_fs::TempDir::new().unwrap();
-        let project = generate(dir.path(), &flags);
+        let project = generate_pinned(dir.path(), &flags, FIXTURE_SHA);
+
+        // Wiring first, then rewrite: patch_cja_dep_to_checkout replaces both
+        // git dependencies with path deps, destroying the pin evidence. The
+        // deterministic override makes the rev pin and all five caller refs
+        // exactly predictable here.
+        workflow::assert_wiring(&project, DEFAULT_REPO, "coreyja/cja", "rev", FIXTURE_SHA);
 
         patch_cja_dep_to_checkout(&project.join("Cargo.toml"), &cja_path);
         cargo_check_generated(&project, "myapp", &format!("cja new {flags:?}"));
@@ -264,6 +292,9 @@ edition = "2021"
     let generated = fs::read_to_string(dir.child("src/bin/myinitapp-cja.rs").path()).unwrap();
     assert!(generated.contains("cja::build_info!().git_sha"));
     assert!(!generated.contains("VERGEN_GIT_SHA"));
+    // `--branch main` wiring is asserted before the rewrite replaces the git
+    // dependencies with path deps.
+    workflow::assert_wiring(dir.path(), DEFAULT_REPO, "coreyja/cja", "branch", "main");
     patch_cja_dep_to_checkout(dir.child("Cargo.toml").path(), &cja_path);
     cargo_check_generated(dir.path(), "myinitapp", "cja init");
     let build = scaffold_cargo(dir.path())
@@ -282,8 +313,13 @@ edition = "2021"
     // the filter lights up. Without this, a gate regression (rustc output
     // format change, path prefix change) would silently turn the gate into a
     // no-op that passes everything.
+    //
+    // No SHA override here — production-like pins: derive the expected ref
+    // from the unmodified manifest (after verifying both dependency pins
+    // agree) and hold the caller to it, again before the rewrite.
     let dir = assert_fs::TempDir::new().unwrap();
     let project = generate(dir.path(), &[]);
+    workflow::assert_production_wiring(&project, DEFAULT_REPO, "coreyja/cja");
     patch_cja_dep_to_checkout(&project.join("Cargo.toml"), &cja_path);
 
     let main_rs = project.join("src/main.rs");
@@ -340,6 +376,7 @@ fn check_kept_script(cja_path: &Path, name: &str, build_rs: &str, expected: &str
         build_rs.as_bytes()
     );
     assert_init_target_layout(dir.path(), name, &bin);
+    workflow::assert_wiring(dir.path(), DEFAULT_REPO, "coreyja/cja", "branch", "main");
     patch_cja_dep_to_checkout(dir.child("Cargo.toml").path(), cja_path);
     cargo_check_generated(dir.path(), name, "cja init with kept build script");
     let probe = r#"
@@ -408,30 +445,171 @@ fn run_checked(mask: u8, mut cmd: std::process::Command, label: &str) {
     );
 }
 
+/// Percent-decode a URL component. Hosts, socket paths and database names
+/// are ASCII in practice; a malformed escape is passed through (it will then
+/// simply fail the local/fixture checks instead of being accepted).
+fn percent_decode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('%') {
+        out.push_str(&rest[..at]);
+        if let Some(byte) = rest
+            .get(at + 1..at + 3)
+            .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(byte as char);
+            rest = &rest[at + 3..];
+        } else {
+            out.push('%');
+            rest = &rest[at + 1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Effective host of one authority member (`host`, `host:port`, `[::1]:port`
+/// or a percent-encoded socket path like `%2Fvar%2Frun%2Fpostgresql`).
+/// The host:port split happens on the raw text *before* decoding, so a
+/// percent-encoded colon cannot masquerade as the port separator.
+fn authority_host(member: &str) -> Result<String, String> {
+    if let Some(rest) = member.strip_prefix('[') {
+        let close = rest
+            .find(']')
+            .ok_or_else(|| format!("unterminated IPv6 literal in URL member {member:?}"))?;
+        let tail = &rest[close + 1..];
+        if let Some(port) = tail.strip_prefix(':') {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("invalid port in URL member {member:?}"));
+            }
+        } else if !tail.is_empty() {
+            return Err(format!(
+                "garbage after IPv6 literal in URL member {member:?}"
+            ));
+        }
+        return Ok(rest[..close].to_string());
+    }
+    let (raw_host, port) = match member.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (member, None),
+    };
+    if let Some(p) = port
+        && (p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(format!("invalid port in URL member {member:?}"));
+    }
+    Ok(percent_decode(raw_host))
+}
+
+fn is_local_pg_host(host: &str) -> bool {
+    // 127.0.0.0/8 is loopback in its entirety; a leading `/` is a Unix
+    // socket path (SQLx's `host=/var/run/postgresql` / `%2Fvar%2F...` forms).
+    host == "localhost" || host == "::1" || host.starts_with("127.") || host.starts_with('/')
+}
+
+/// Validate `CJA_SCAFFOLD_DATABASE_URL` by parsing it: every effective host
+/// (authority members *and* the `host` query parameter, which libpq/SQLx
+/// accept as an alternative/extra host source) must be loopback or a local
+/// socket, and the database (path or `dbname` parameter) must be one of the
+/// two fixture names. Text anywhere else in the URL — a username like
+/// `localhost` — proves nothing, so the whole-URL substring check this
+/// replaces accepted `postgres://localhost@db.example.invalid/...`.
+fn validate_scaffold_database_url(url: &str) -> Result<(), String> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| "CJA_SCAFFOLD_DATABASE_URL must be a postgres:// URL".to_string())?;
+    if scheme != "postgres" && scheme != "postgresql" {
+        return Err(format!(
+            "unexpected scheme {scheme:?} in CJA_SCAFFOLD_DATABASE_URL"
+        ));
+    }
+    // Strip fragment, then query, from the tail.
+    let rest = rest.split_once('#').map_or(rest, |(r, _)| r);
+    let (path_part, query) = match rest.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (rest, ""),
+    };
+    let (authority, db_path) = match path_part.split_once('/') {
+        Some((a, d)) => (a, Some(d)),
+        None => (path_part, None),
+    };
+    // userinfo is everything before the LAST '@' (a password may contain '@');
+    // only the remainder is host material.
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+
+    let mut hosts: Vec<String> = Vec::new();
+    for member in hostport.split(',') {
+        if member.is_empty() {
+            continue;
+        }
+        hosts.push(authority_host(member)?);
+    }
+
+    let mut dbs: Vec<String> = Vec::new();
+    if let Some(db) = db_path
+        && !db.is_empty()
+    {
+        dbs.push(percent_decode(db));
+    }
+
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').ok_or_else(|| {
+            format!("malformed query parameter {pair:?} in CJA_SCAFFOLD_DATABASE_URL")
+        })?;
+        match percent_decode(key).as_str() {
+            "host" => {
+                for member in percent_decode(value).split(',') {
+                    if member.is_empty() {
+                        continue;
+                    }
+                    hosts.push(authority_host(member)?);
+                }
+            }
+            "dbname" => dbs.push(percent_decode(value)),
+            "hostaddr" => {
+                // libpq-only, unsupported by SQLx; a bare address with no
+                // host to check is exactly the kind of thing to refuse.
+                return Err(
+                    "CJA_SCAFFOLD_DATABASE_URL must not use the hostaddr parameter".to_string(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    if hosts.is_empty() {
+        return Err("CJA_SCAFFOLD_DATABASE_URL must name a host".to_string());
+    }
+    for host in &hosts {
+        if !is_local_pg_host(host) {
+            return Err(format!(
+                "CJA_SCAFFOLD_DATABASE_URL host {host:?} is not loopback or a local socket"
+            ));
+        }
+    }
+    if dbs.is_empty() {
+        return Err("CJA_SCAFFOLD_DATABASE_URL must name a dedicated scratch database".to_string());
+    }
+    for db in &dbs {
+        if db != "scaffold_check" && db != "cja_scaffold_scratch" {
+            return Err(format!(
+                "CJA_SCAFFOLD_DATABASE_URL must name scaffold_check or cja_scaffold_scratch (got {db:?})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The disposable database the CI-command pass may use. Never falls back to
 /// an ambient developer URL: `CJA_SCAFFOLD_DATABASE_URL` must be set, point at
 /// a loopback host or the local socket, and name a dedicated scratch database.
 fn scaffold_database_url() -> String {
-    let url = std::env::var("CJA_SCAFFOLD_DATABASE_URL")
-        .expect("set CJA_SCAFFOLD_DATABASE_URL to a disposable scaffold_check / cja_scaffold_scratch database");
-    let name = url
-        .split(['?', '#'])
-        .next()
-        .and_then(|u| u.rsplit('/').next())
-        .unwrap_or_default();
-    assert!(
-        name == "scaffold_check" || name == "cja_scaffold_scratch",
-        "CJA_SCAFFOLD_DATABASE_URL must name scaffold_check or cja_scaffold_scratch"
+    let url = std::env::var("CJA_SCAFFOLD_DATABASE_URL").expect(
+        "set CJA_SCAFFOLD_DATABASE_URL to a disposable scaffold_check / cja_scaffold_scratch database",
     );
-    let local = url.contains("localhost")
-        || url.contains("127.0.0.1")
-        || url.contains("host=/")
-        || url.contains("%2F")
-        || url.starts_with("postgres:///");
-    assert!(
-        local,
-        "CJA_SCAFFOLD_DATABASE_URL must be loopback or a local socket"
-    );
+    if let Err(problem) = validate_scaffold_database_url(&url) {
+        panic!("{problem}: CJA_SCAFFOLD_DATABASE_URL={url}");
+    }
     url
 }
 
@@ -552,14 +730,19 @@ fn check_deploy_gate(caller: &serde_yaml::Value, deploy: &serde_yaml::Value) {
         inner["concurrency"]["cancel-in-progress"].as_bool(),
         Some(false)
     );
-    let flyctl = inner["steps"]
-        .as_sequence()
-        .unwrap()
-        .iter()
-        .find_map(|s| s["run"].as_str().filter(|r| r.starts_with("flyctl deploy")))
-        .unwrap();
+    assert_eq!(
+        step(inner, "Checkout")["uses"].as_str(),
+        Some("actions/checkout@v4")
+    );
+    let flyctl = step(inner, "Deploy")["run"].as_str().unwrap();
+    assert!(flyctl.starts_with("flyctl deploy"));
     assert!(flyctl.contains("--ha=false"));
     assert!(flyctl.contains("--build-arg GIT_SHA=${{ github.sha }}"));
+    // The deploy step receives the mapped token by name.
+    assert_eq!(
+        step(inner, "Deploy")["env"]["FLY_API_TOKEN"].as_str(),
+        Some("${{ secrets.FLY_API_TOKEN }}")
+    );
     let expr = caller["jobs"]["deploy"]["with"]["enabled"]
         .as_str()
         .unwrap();
@@ -573,35 +756,201 @@ fn check_deploy_gate(caller: &serde_yaml::Value, deploy: &serde_yaml::Value) {
     }
 }
 
-fn check_callee_commands(callees: &Callees) {
-    let run_lines = |name: &str| -> Vec<String> {
-        only_job(&callees[name])["steps"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .filter_map(|s| s["run"].as_str().map(str::to_owned))
-            .collect()
-    };
-    assert!(run_lines("fmt").contains(&"cargo fmt --all -- --check".to_string()));
-    assert!(run_lines("clippy").contains(&"cargo clippy --all-targets -- -D warnings".to_string()));
-    assert!(run_lines("test").contains(&"cargo test --all-targets".to_string()));
-    let sqlx_runs = run_lines("sqlx-check");
-    assert!(sqlx_runs.contains(&"cargo install sqlx-cli --version 0.9.0 --locked --no-default-features --features rustls,postgres,sqlx-toml".to_string()));
-    assert!(
-        sqlx_runs.contains(&"cargo sqlx prepare --workspace --check -- --all-targets".to_string())
+/// A job step, looked up by its `name`.
+fn step<'a>(job: &'a serde_yaml::Value, name: &str) -> &'a serde_yaml::Value {
+    job["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"].as_str() == Some(name))
+        .unwrap_or_else(|| panic!("step {name:?} missing"))
+}
+
+/// Every step name, in order — the `SQLx` steps in particular are order-
+/// sensitive (migrations must run before the prepare check queries the live
+/// schema).
+fn step_names(job: &serde_yaml::Value) -> Vec<&str> {
+    job["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().expect("unnamed step"))
+        .collect()
+}
+
+/// One declared `workflow_call` input: type, default and required flag.
+fn check_input(call: &serde_yaml::Value, name: &str, ty: &str, default: &str, required: bool) {
+    let decl = call
+        .get("inputs")
+        .and_then(|i| i.get(name))
+        .unwrap_or_else(|| panic!("input {name:?} not declared"));
+    assert_eq!(decl["type"].as_str(), Some(ty), "input {name} type");
+    assert_eq!(
+        decl.get("default").and_then(serde_yaml::Value::as_str),
+        Some(default),
+        "input {name} default"
     );
-    for name in ["clippy", "test"] {
-        let steps = only_job(&callees[name])["steps"]
-            .as_sequence()
-            .unwrap()
-            .clone();
-        assert!(
-            steps
-                .iter()
-                .any(|s| s["env"]["SQLX_OFFLINE"].as_str() == Some("true")),
-            "{name}"
-        );
-    }
+    assert_eq!(
+        decl.get("required").and_then(serde_yaml::Value::as_bool),
+        Some(required),
+        "input {name} required"
+    );
+}
+
+/// The `workflow_call` key must exist even when its declarations are empty
+/// (an empty block deserializes as null).
+fn require_workflow_call(workflow: &serde_yaml::Value, name: &str) {
+    assert!(
+        workflow["on"]
+            .as_mapping()
+            .unwrap_or_else(|| panic!("{name}: `on` is not a mapping"))
+            .contains_key("workflow_call"),
+        "{name}: workflow_call not declared"
+    );
+}
+
+/// A `setup-rust-toolchain` step must NOT pin a `toolchain` input: the
+/// action reads the caller's rust-toolchain.toml (stable when absent).
+fn check_rust_install(install: &serde_yaml::Value) {
+    assert_eq!(
+        install["uses"].as_str(),
+        Some("actions-rust-lang/setup-rust-toolchain@v1")
+    );
+    assert!(
+        install
+            .get("with")
+            .is_none_or(|w| w.get("toolchain").is_none()),
+        "Install Rust must not pin a toolchain: the caller's rust-toolchain.toml decides"
+    );
+}
+
+fn check_fmt_workflow(callees: &Callees) {
+    require_workflow_call(&callees["fmt"], "fmt");
+    let job = only_job(&callees["fmt"]);
+    assert_eq!(
+        step_names(&job),
+        vec!["Checkout", "Install Rust", "Check formatting"]
+    );
+    assert_eq!(
+        step(&job, "Checkout")["uses"].as_str(),
+        Some("actions/checkout@v4")
+    );
+    check_rust_install(step(&job, "Install Rust"));
+    assert_eq!(
+        step(&job, "Install Rust")["with"]["components"].as_str(),
+        Some("rustfmt")
+    );
+    assert_eq!(
+        step(&job, "Install Rust")["with"]["cache"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        step(&job, "Check formatting")["run"].as_str(),
+        Some("cargo fmt --all -- --check")
+    );
+}
+
+fn check_clippy_workflow(callees: &Callees) {
+    require_workflow_call(&callees["clippy"], "clippy");
+    let job = only_job(&callees["clippy"]);
+    assert_eq!(
+        step_names(&job),
+        vec!["Checkout", "Install Rust", "Run clippy"]
+    );
+    assert_eq!(
+        step(&job, "Checkout")["uses"].as_str(),
+        Some("actions/checkout@v4")
+    );
+    check_rust_install(step(&job, "Install Rust"));
+    assert_eq!(
+        step(&job, "Install Rust")["with"]["components"].as_str(),
+        Some("clippy")
+    );
+    let run = step(&job, "Run clippy");
+    assert_eq!(
+        run["run"].as_str(),
+        Some("cargo clippy --all-targets -- -D warnings")
+    );
+    // Offline mode on the clippy step itself — accepting it anywhere in the
+    // job would let a drift onto a setup step pass.
+    assert_eq!(run["env"]["SQLX_OFFLINE"].as_str(), Some("true"));
+}
+
+fn check_test_workflow(callees: &Callees) {
+    require_workflow_call(&callees["test"], "test");
+    let call = &callees["test"]["on"]["workflow_call"];
+    check_input(call, "db-name", "string", "test_db", false);
+    check_input(call, "postgres-version", "string", "16", false);
+    check_input(call, "extra-setup", "string", "", false);
+    check_input(call, "runner", "string", "ubuntu-latest", false);
+    let job = only_job(&callees["test"]);
+    // The runner label binds to the input, not a literal.
+    assert_eq!(job["runs-on"].as_str(), Some("${{ inputs.runner }}"));
+    assert_eq!(
+        step_names(&job),
+        vec!["Checkout", "Install Rust", "Extra setup", "Run tests"]
+    );
+    assert_eq!(
+        step(&job, "Checkout")["uses"].as_str(),
+        Some("actions/checkout@v4")
+    );
+    check_rust_install(step(&job, "Install Rust"));
+    let extra = step(&job, "Extra setup");
+    assert_eq!(
+        extra["if"].as_str(),
+        Some("${{ inputs.extra-setup != '' }}")
+    );
+    assert_eq!(extra["shell"].as_str(), Some("bash"));
+    assert_eq!(extra["run"].as_str(), Some("${{ inputs.extra-setup }}"));
+    let run = step(&job, "Run tests");
+    assert_eq!(run["run"].as_str(), Some("cargo test --all-targets"));
+    // Offline mode on the test step itself, next to the live DATABASE_URL.
+    assert_eq!(run["env"]["SQLX_OFFLINE"].as_str(), Some("true"));
+}
+
+fn check_sqlx_check_workflow(callees: &Callees) {
+    require_workflow_call(&callees["sqlx-check"], "sqlx-check");
+    let call = &callees["sqlx-check"]["on"]["workflow_call"];
+    check_input(call, "db-name", "string", "test_db", false);
+    check_input(call, "postgres-version", "string", "16", false);
+    check_input(call, "migrate-command", "string", "sqlx migrate run", false);
+    let job = only_job(&callees["sqlx-check"]);
+    // Ordered: install, create, migrate, then the prepare check — removing
+    // the migration step (or reordering it after the check) must fail here.
+    assert_eq!(
+        step_names(&job),
+        vec![
+            "Checkout",
+            "Install Rust",
+            "Install sqlx-cli",
+            "Create database",
+            "Run migrations",
+            "Check sqlx prepare"
+        ]
+    );
+    assert_eq!(
+        step(&job, "Checkout")["uses"].as_str(),
+        Some("actions/checkout@v4")
+    );
+    check_rust_install(step(&job, "Install Rust"));
+    assert_eq!(
+        step(&job, "Install sqlx-cli")["run"].as_str(),
+        Some(
+            "cargo install sqlx-cli --version 0.9.0 --locked --no-default-features --features rustls,postgres,sqlx-toml"
+        )
+    );
+    assert_eq!(
+        step(&job, "Create database")["run"].as_str(),
+        Some("sqlx database create")
+    );
+    assert_eq!(
+        step(&job, "Run migrations")["run"].as_str(),
+        Some("${{ inputs.migrate-command }}")
+    );
+    assert_eq!(
+        step(&job, "Check sqlx prepare")["run"].as_str(),
+        Some("cargo sqlx prepare --workspace --check -- --all-targets")
+    );
 }
 
 fn check_postgres(callees: &Callees, ci: &serde_yaml::Value) {
@@ -620,6 +969,19 @@ fn check_postgres(callees: &Callees, ci: &serde_yaml::Value) {
         test_pg["image"].as_str(),
         Some("postgres:${{ inputs.postgres-version }}")
     );
+    // The service database and the connection URL both bind to the db-name
+    // input; the port mapping is the loopback 5432 mapping.
+    for pg in [&test_pg, &sqlx_pg] {
+        assert_eq!(
+            pg["env"]["POSTGRES_DB"].as_str(),
+            Some("${{ inputs.db-name }}")
+        );
+        assert_eq!(pg["env"]["POSTGRES_USER"].as_str(), Some("postgres"));
+        assert_eq!(pg["env"]["POSTGRES_PASSWORD"].as_str(), Some("postgres"));
+        let ports = pg["ports"].as_sequence().unwrap();
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].as_str(), Some("5432:5432"));
+    }
     let tokens = |v: &serde_yaml::Value| -> Vec<String> {
         v["options"]
             .as_str()
@@ -701,16 +1063,41 @@ fn generated_ci_matches_reusable_workflows_in_checkout() {
         .map(|n| n.as_str().unwrap())
         .collect();
     assert_eq!(needs, ["fmt", "clippy", "test", "sqlx-check", "cargo-deny"]);
+    // The inline cargo-deny job: exact commands, not just a step count.
+    let deny = &caller["jobs"]["cargo-deny"];
     assert_eq!(
-        caller["jobs"]["cargo-deny"]["steps"]
-            .as_sequence()
-            .unwrap()
-            .len(),
-        4
+        step_names(deny),
+        vec![
+            "Checkout",
+            "Install cargo-binstall",
+            "Install cargo-deny",
+            "Run cargo deny"
+        ]
+    );
+    assert_eq!(
+        step(deny, "Checkout")["uses"].as_str(),
+        Some("actions/checkout@v4")
+    );
+    assert_eq!(
+        step(deny, "Install cargo-binstall")["run"].as_str(),
+        Some(
+            "curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash"
+        )
+    );
+    assert_eq!(
+        step(deny, "Install cargo-deny")["run"].as_str(),
+        Some("cargo binstall --no-confirm cargo-deny@0.22.3")
+    );
+    assert_eq!(
+        step(deny, "Run cargo deny")["run"].as_str(),
+        Some("cargo deny check bans")
     );
 
     check_deploy_gate(&caller, &callees["deploy"]);
-    check_callee_commands(&callees);
+    check_fmt_workflow(&callees);
+    check_clippy_workflow(&callees);
+    check_test_workflow(&callees);
+    check_sqlx_check_workflow(&callees);
     check_postgres(&callees, &load_yaml(&workflows.join("ci.yml")));
 }
 
@@ -740,4 +1127,53 @@ fn reject_remote_scaffold_database() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// The guard parses the URL rather than searching it: both local transports
+/// (TCP loopback and Unix socket, raw and percent-encoded, authority and
+/// query-parameter forms) are accepted, and every way to smuggle a remote
+/// host — username decoy, remote host, query-parameter host, multi-host
+/// list, hostaddr, wrong database — is rejected.
+#[test]
+fn scaffold_database_guard_matrix() {
+    for ok in [
+        // TCP loopback (the CI service-container form)
+        "postgres://postgres:postgres@localhost:5432/scaffold_check",
+        "postgres://127.0.0.1:5432/cja_scaffold_scratch",
+        "postgresql://localhost/scaffold_check",
+        // Unix socket via query parameter (the documented local form)
+        "postgres:///cja_scaffold_scratch?host=/var/run/postgresql",
+        // Unix socket percent-encoded in the authority, with a user
+        "postgres://coreyja@%2Fvar%2Frun%2Fpostgresql/cja_scaffold_scratch",
+        "postgres://coreyja@%2Fvar%2Frun%2Fpostgresql/cja_scaffold_scratch?host=/var/run/postgresql",
+    ] {
+        validate_scaffold_database_url(ok).unwrap_or_else(|e| panic!("{ok} must be accepted: {e}"));
+    }
+    for bad in [
+        // localhost in the *username* (the pinned round-1 defect)
+        "postgres://localhost@db.example.invalid/scaffold_check",
+        // plain remote host, with and without a port
+        "postgres://user@db.example.invalid:5432/scaffold_check",
+        "postgres://db.example.invalid/scaffold_check",
+        // remote host smuggled through the query parameter
+        "postgres:///scaffold_check?host=db.example.invalid",
+        // one remote member in a multi-host list
+        "postgres://127.0.0.1:5432,db.example.invalid/scaffold_check",
+        // remote query host in addition to a local authority host
+        "postgres://localhost:5432/scaffold_check?host=db.example.invalid",
+        // remote database name on a local host
+        "postgres://localhost:5432/prod",
+        "postgres://localhost:5432/scaffold_check?dbname=prod",
+        // bare libpq hostaddr, no host to validate
+        "postgres:///scaffold_check?hostaddr=10.0.0.5",
+        // no host at all
+        "postgres:///scaffold_check",
+        // not a postgres URL
+        "mysql://localhost/scaffold_check",
+    ] {
+        assert!(
+            validate_scaffold_database_url(bad).is_err(),
+            "{bad} must be rejected"
+        );
+    }
 }
