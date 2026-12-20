@@ -607,6 +607,104 @@ async fn handler(session: cja::server::session::Session<MySession>) -> impl Into
 }
 ```
 
+#### User-aware sessions
+
+Use `Session<CJASession>` without an app wrapper. The user extractors never
+create sessions. Missing users (including orphaned bindings) count as signed
+out. HTML GETs redirect to a root-relative login path without its own query
+or fragment, with a safe encoded `return_to`. Validate it again with
+`safe_return_to` after decoding. Other requests get 401. Lookup failures give 500.
+
+```rust
+use cja::server::user::{SessionUser, CurrentUser, OptionalUser};
+
+#[derive(sqlx::FromRow)]
+struct User { name: String }
+
+#[async_trait::async_trait]
+impl SessionUser for User {
+    async fn find_by_id(db: &sqlx::PgPool, id: uuid::Uuid) -> cja::Result<Option<Self>> {
+        Ok(sqlx::query_as("SELECT name FROM app_users WHERE user_id = $1")
+            .bind(id).fetch_optional(db).await?)
+    }
+}
+
+async fn account(CurrentUser(user): CurrentUser<User>) -> String { user.name }
+async fn home(OptionalUser(user): OptionalUser<User>) -> String {
+    user.map_or_else(|| "Guest".into(), |u| u.name)
+}
+```
+
+See [the complete handlers](../cja.app/src/example.rs) at `/example/account`.
+Set `EXAMPLE_DEMO_PASSWORD` for Ada. Blank or unset disables login (503), except
+in explicit `CJA_DEMO_LOCAL=true` mode where the fallback is `local-ada-only`.
+The origin is https://cja.app or http://localhost:<PORT> in local mode.
+
+Follow [OWASP login CSRF guidance](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html#possible-csrf-vulnerabilities-in-login-forms).
+Create or recover the anonymous session on GET only. Render with no-store.
+
+```rust
+let token = mint_csrf(&state.cookie_key, row.session_id, row.user_id);
+html! { input type="hidden" name="csrf" value=(token); }
+```
+
+On POST require exactly one Origin equal to the configured origin. Use
+`CookieJar` to decrypt the UUID and `CJASession::load` to require an existing row.
+Avoid `Session` here because it can mint a replacement cookie on a cookieless
+cross-site POST. Reject missing or stale state with 403 and a GET retry link.
+The following excerpts assume that guard and an app credential checker.
+
+```rust
+// Login POST
+if !verify_csrf(&state.cookie_key, row.session_id, row.user_id, &form.csrf) {
+    return Ok(rejected());
+}
+let Some(uid) = authenticate(&form).await? else { return Ok(rejected()) };
+let new = match session::login(&state, &jar, uid).await {
+    Ok(new) => new,
+    Err(e) if e.downcast_ref::<session::StaleSession>().is_some() => return Ok(rejected()),
+    Err(e) => return Err(e.into()),
+};
+session::set_flash(&state.db, new.session_id, session::FLASH_TYPE_SUCCESS, "Welcome").await?;
+
+// Account GET, once even with concurrent readers
+let banner = session::take_flash(&state.db, row.session_id).await?;
+
+// Logout POST, after loading its own live row
+if !verify_csrf(&state.cookie_key, row.session_id, row.user_id, &form.csrf) {
+    return Ok(rejected());
+}
+session::logout(&state, &jar).await?;
+```
+
+Infrastructure errors propagate as 500. Flash is written after rotation commits.
+Never retry rejected forms via fresh login. Absent or malformed cookies allow
+fresh login only in independently CSRF-protected, authenticated flows. Rotation
+preserves creation time and flash, so consume app ceremony state first. Apps can
+add a foreign key to their users with ON DELETE CASCADE. Passport identity
+remains independent. Set a stable secret `COOKIE_KEY` across replicas. Changing
+it invalidates cookies and tokens. An unset key regenerates on restart and logs
+everyone out. Never log form tokens.
+
+#### Breaking changes
+
+`CJASession` now includes `user_id: Option<uuid::Uuid>`. Include `user_id` in
+every SELECT and RETURNING projection for `query_as::<_, CJASession>` and
+update struct literals. Missing projections cause decode errors and HTTP 500.
+
+Before applying migration `20261219120000`, back up sessions and inspect existing
+columns, defaults, dependent constraints and nil UUIDs. The three columns must
+be nullable UUID/text/text with no identity or generation and either no default
+or literal typed NULL. Only NULL means anonymous. Reconcile incompatible columns,
+nil rows or a reserved `sessions_user_id_not_nil` constraint in an operator-reviewed
+app change before retrying. Failure rolls back DDL and leaves the version unapplied.
+
+There is no down migration. For binary rollback restore the previous compatible
+library and CLI together, keep the additive schema and ledger, and test the
+previous app against them. If reversal is essential, back up data, check ownership
+and dependencies and review a separate forward migration. Never automatically
+drop app columns or constraints, edit applied migrations or delete ledger rows.
+
 ### Session lifecycle
 
 The `Session` extractor refreshes `sessions.updated_at` at most once per

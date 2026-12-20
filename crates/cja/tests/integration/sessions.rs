@@ -6,7 +6,10 @@ use uuid::Uuid;
 
 /// Mint a private `__Host-session_id` cookie exactly as the server writes
 /// it, mirroring cja-passport tests' `make_session_cookie`.
-fn mint_session_cookie(session_id: Uuid, key: &cja::server::cookies::CookieKey) -> String {
+pub(super) fn mint_session_cookie(
+    session_id: Uuid,
+    key: &cja::server::cookies::CookieKey,
+) -> String {
     let key = key.0.clone();
     let mut jar = tower_cookies::cookie::CookieJar::new();
     jar.private_mut(&key)
@@ -57,7 +60,7 @@ struct TestSession {
 impl AppSession for TestSession {
     async fn from_db(pool: &PgPool, session_id: Uuid) -> cja::Result<Option<Self>> {
         let row = sqlx::query(
-            "SELECT session_id, created_at, updated_at FROM sessions WHERE session_id = $1",
+            "SELECT session_id, user_id, created_at, updated_at FROM sessions WHERE session_id = $1",
         )
         .bind(session_id)
         .fetch_optional(pool)
@@ -66,6 +69,7 @@ impl AppSession for TestSession {
         Ok(row.map(|row| Self {
             inner: CJASession {
                 session_id: row.get("session_id"),
+                user_id: row.get("user_id"),
                 created_at: row.get::<jiff_sqlx::Timestamp, _>("created_at").to_jiff(),
                 updated_at: row.get::<jiff_sqlx::Timestamp, _>("updated_at").to_jiff(),
             },
@@ -75,7 +79,7 @@ impl AppSession for TestSession {
 
     async fn create(pool: &PgPool) -> cja::Result<Self> {
         let row = sqlx::query(
-            "INSERT INTO sessions DEFAULT VALUES RETURNING session_id, created_at, updated_at",
+            "INSERT INTO sessions DEFAULT VALUES RETURNING session_id, user_id, created_at, updated_at",
         )
         .fetch_one(pool)
         .await?;
@@ -83,6 +87,7 @@ impl AppSession for TestSession {
         Ok(Self {
             inner: CJASession {
                 session_id: row.get("session_id"),
+                user_id: row.get("user_id"),
                 created_at: row.get::<jiff_sqlx::Timestamp, _>("created_at").to_jiff(),
                 updated_at: row.get::<jiff_sqlx::Timestamp, _>("updated_at").to_jiff(),
             },
@@ -258,17 +263,8 @@ impl AppSession for ErroringSession {
     }
 
     async fn create(pool: &PgPool) -> cja::Result<Self> {
-        let row = sqlx::query(
-            "INSERT INTO sessions DEFAULT VALUES RETURNING session_id, created_at, updated_at",
-        )
-        .fetch_one(pool)
-        .await?;
         Ok(Self {
-            inner: CJASession {
-                session_id: row.get("session_id"),
-                created_at: row.get::<jiff_sqlx::Timestamp, _>("created_at").to_jiff(),
-                updated_at: row.get::<jiff_sqlx::Timestamp, _>("updated_at").to_jiff(),
-            },
+            inner: CJASession::create(pool).await?,
         })
     }
 
@@ -377,7 +373,7 @@ async fn missing_session_row_creates_new_session() {
 
 /// Backdate `session_id` by `interval`, disabling the `update_sessions_updated_at`
 /// trigger around the UPDATE (the trigger re-stamps every UPDATE).
-async fn backdate_session(pool: &PgPool, session_id: Uuid, interval: &str) {
+pub(super) async fn backdate_session(pool: &PgPool, session_id: Uuid, interval: &str) {
     sqlx::query("ALTER TABLE sessions DISABLE TRIGGER update_sessions_updated_at")
         .execute(pool)
         .await
@@ -592,4 +588,225 @@ async fn failed_activity_refresh_does_not_fail_the_request() {
         .execute(&pool)
         .await
         .unwrap();
+}
+
+mod transitions {
+    use super::*;
+    use axum::{
+        body::Body,
+        extract::State,
+        http::{Request, StatusCode, header::SET_COOKIE},
+        response::Response,
+        routing::post,
+    };
+    use cja::server::{
+        cookies::{CookieJar, CookieKey},
+        session::{self, Flash},
+    };
+    use tower::ServiceExt as _;
+    const USER: Uuid = Uuid::from_bytes([1; 16]);
+
+    async fn setup() -> (CookieProbeState, cja::testing::test_db::TestDatabaseGuard) {
+        let (db, guard) = crate::common::db::setup_test_db().await.unwrap();
+        (
+            CookieProbeState {
+                db,
+                cookie_key: CookieKey::generate(),
+            },
+            guard,
+        )
+    }
+    async fn send(state: &CookieProbeState, path: &str, cookie: Option<&str>) -> Response {
+        async fn login(
+            State(a): State<CookieProbeState>,
+            jar: CookieJar<CookieProbeState>,
+        ) -> StatusCode {
+            match session::login(&a, &jar, USER).await {
+                Ok(row) => {
+                    assert_eq!(row.user_id, Some(USER));
+                    StatusCode::OK
+                }
+                Err(e) if e.downcast_ref::<session::StaleSession>().is_some() => {
+                    StatusCode::CONFLICT
+                }
+                Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            }
+        }
+        async fn nil(State(a): State<CookieProbeState>, jar: CookieJar<CookieProbeState>) {
+            assert!(session::login(&a, &jar, Uuid::nil()).await.is_err());
+        }
+        async fn logout(State(a): State<CookieProbeState>, jar: CookieJar<CookieProbeState>) {
+            session::logout(&a, &jar).await.unwrap();
+        }
+        let router = axum::Router::new()
+            .route("/login", post(login))
+            .route("/nil", post(nil))
+            .route("/logout", post(logout))
+            .layer(tower_cookies::CookieManagerLayer::new())
+            .with_state(state.clone());
+        let mut req = Request::post(path);
+        if let Some(c) = cookie {
+            req = req.header("cookie", c);
+        }
+        router
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+    fn issued(r: &Response, a: &CookieProbeState) -> Uuid {
+        assert_eq!(r.status(), 200);
+        let mut jar = tower_cookies::cookie::CookieJar::new();
+        jar.add_original(
+            tower_cookies::Cookie::parse(r.headers()[SET_COOKIE].to_str().unwrap().to_owned())
+                .unwrap(),
+        );
+        jar.private(&a.cookie_key)
+            .get(SESSION_COOKIE_NAME)
+            .unwrap()
+            .value()
+            .parse()
+            .unwrap()
+    }
+    async fn ids(p: &PgPool) -> Vec<Uuid> {
+        sqlx::query_scalar("SELECT session_id FROM sessions")
+            .fetch_all(p)
+            .await
+            .unwrap()
+    }
+    async fn seed(a: &CookieProbeState) -> (CJASession, String) {
+        let row = CJASession::create(&a.db).await.unwrap();
+        let c = mint_session_cookie(row.session_id, &a.cookie_key);
+        session::set_flash(&a.db, row.session_id, session::FLASH_TYPE_INFO, "hi")
+            .await
+            .unwrap();
+        (row, c)
+    }
+    fn message() -> Flash {
+        Flash {
+            message: "hi".into(),
+            kind: "info".into(),
+        }
+    }
+    #[tokio::test]
+    async fn login_rotates_session_id_and_binds_user() {
+        let (a, _guard) = setup().await;
+        let (old, c) = seed(&a).await;
+        let id = issued(&send(&a, "/login", Some(&c)).await, &a);
+        assert_ne!(id, old.session_id);
+        assert_eq!(ids(&a.db).await, [id]);
+        let new = CJASession::load(&a.db, id).await.unwrap().unwrap();
+        assert_eq!(new.user_id, Some(USER));
+        assert_eq!(new.created_at, old.created_at);
+        assert_eq!(
+            session::take_flash(&a.db, id).await.unwrap(),
+            Some(message())
+        );
+    }
+    #[tokio::test]
+    async fn login_without_existing_session_creates_one() {
+        let (a, _guard) = setup().await;
+        let id = issued(&send(&a, "/login", None).await, &a);
+        assert_eq!(
+            CJASession::load(&a.db, id).await.unwrap().unwrap().user_id,
+            Some(USER)
+        );
+    }
+    #[tokio::test]
+    async fn login_rejects_stale_rotation() {
+        let (a, _guard) = setup().await;
+        let (_, c) = seed(&a).await;
+        let (x, y) = tokio::join!(send(&a, "/login", Some(&c)), send(&a, "/login", Some(&c)));
+        let (win, lose) = if x.status() == 200 { (x, y) } else { (y, x) };
+        let id = issued(&win, &a);
+        for r in [lose, send(&a, "/login", Some(&c)).await] {
+            assert_eq!(r.status(), 409);
+            assert!(!r.headers().contains_key(SET_COOKIE));
+        }
+        assert_eq!(ids(&a.db).await, [id]);
+    }
+    #[tokio::test]
+    async fn login_insert_failure_rolls_back() {
+        let (a, _guard) = setup().await;
+        let (old, c) = seed(&a).await;
+        sqlx::query("ALTER TABLE sessions ADD CHECK(user_id IS NULL)")
+            .execute(&a.db)
+            .await
+            .unwrap();
+        let r = send(&a, "/login", Some(&c)).await;
+        assert_eq!(r.status(), 500);
+        assert!(!r.headers().contains_key(SET_COOKIE));
+        assert_eq!(ids(&a.db).await, [old.session_id]);
+        assert_eq!(
+            session::take_flash(&a.db, old.session_id).await.unwrap(),
+            Some(message())
+        );
+    }
+    #[tokio::test]
+    async fn login_rejects_nil_user_id() {
+        let (a, _guard) = setup().await;
+        let r = send(&a, "/nil", None).await;
+        assert_eq!(r.status(), 200);
+        assert!(!r.headers().contains_key(SET_COOKIE));
+        assert_eq!(ids(&a.db).await, Vec::<Uuid>::new());
+    }
+    #[tokio::test]
+    async fn logout_deletes_row_and_expires_cookie() {
+        let (a, _guard) = setup().await;
+        let (_, c) = seed(&a).await;
+        let r = send(&a, "/logout", Some(&c)).await;
+        assert_eq!(r.status(), 200);
+        assert!(
+            r.headers()[SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .contains("Expires=Thu, 01 Jan 1970")
+        );
+        assert_eq!(ids(&a.db).await, Vec::<Uuid>::new());
+    }
+    #[tokio::test]
+    async fn logout_is_idempotent_without_cookie() {
+        let (a, _guard) = setup().await;
+        let (old, _) = seed(&a).await;
+        let r = send(&a, "/logout", None).await;
+        assert_eq!(r.status(), 200);
+        assert!(!r.headers().contains_key(SET_COOKIE));
+        assert_eq!(ids(&a.db).await, [old.session_id]);
+    }
+    #[tokio::test]
+    async fn set_flash_then_take_flash_clears() {
+        let (a, _guard) = setup().await;
+        let (row, _) = seed(&a).await;
+        let id = row.session_id;
+        assert_eq!(
+            session::take_flash(&a.db, id).await.unwrap(),
+            Some(message())
+        );
+        let before = CJASession::load(&a.db, id).await.unwrap().unwrap();
+        assert_eq!(session::take_flash(&a.db, id).await.unwrap(), None);
+        assert_eq!(
+            CJASession::load(&a.db, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .updated_at,
+            before.updated_at
+        );
+    }
+    #[tokio::test]
+    async fn flash_on_missing_session() {
+        let (a, _guard) = setup().await;
+        let id = Uuid::new_v4();
+        assert_eq!(session::take_flash(&a.db, id).await.unwrap(), None);
+        assert!(session::set_flash(&a.db, id, "info", "hi").await.is_err());
+    }
+    #[tokio::test]
+    async fn take_flash_is_single_shot_under_concurrency() {
+        let (a, _guard) = setup().await;
+        let (row, _) = seed(&a).await;
+        let take = || session::take_flash(&a.db, row.session_id);
+        let (x, y) = tokio::join!(take(), take());
+        let (x, y) = (x.unwrap(), y.unwrap());
+        assert_ne!(x.is_some(), y.is_some());
+        assert_eq!(x.or(y), Some(message()));
+    }
 }

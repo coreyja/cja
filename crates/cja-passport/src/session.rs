@@ -20,7 +20,7 @@ pub struct PassportSession {
 impl AppSession for PassportSession {
     async fn from_db(pool: &sqlx::PgPool, id: Uuid) -> cja::Result<Option<Self>> {
         let row = sqlx::query(
-            "SELECT s.session_id, s.created_at, s.updated_at, p.user_id
+            "SELECT s.session_id, s.user_id AS framework_user_id, s.created_at, s.updated_at, p.user_id
              FROM sessions s LEFT JOIN passport_sessions p USING (session_id)
              WHERE s.session_id = $1",
         )
@@ -31,6 +31,7 @@ impl AppSession for PassportSession {
             Ok(Self {
                 inner: CJASession {
                     session_id: row.try_get("session_id")?,
+                    user_id: row.try_get("framework_user_id")?,
                     created_at: row
                         .try_get::<jiff_sqlx::Timestamp, _>("created_at")?
                         .to_jiff(),
@@ -45,11 +46,7 @@ impl AppSession for PassportSession {
     }
 
     async fn create(pool: &sqlx::PgPool) -> cja::Result<Self> {
-        let inner = sqlx::query_as::<_, CJASession>(
-            "INSERT INTO sessions DEFAULT VALUES RETURNING session_id, created_at, updated_at",
-        )
-        .fetch_one(pool)
-        .await?;
+        let inner = CJASession::create(pool).await?;
         Ok(Self {
             inner,
             user_id: None,

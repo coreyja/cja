@@ -25,6 +25,7 @@ async fn fresh_database_passes() {
     let (pool, _guard) = migrated_db().await;
     check_schema(&pool).await.unwrap();
     check_schema_for(&pool, &[Group::Jobs]).await.unwrap();
+    check_schema_for(&pool, &[Group::Sessions]).await.unwrap();
 }
 
 #[tokio::test]
@@ -232,4 +233,91 @@ async fn check_uses_the_supplied_pools_connections() {
         matches!(error, ContractError::Unverified(sqlx::Error::PoolClosed)),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn session_contract_never_executes() {
+    let (p, _guard) = migrated_db().await;
+    sqlx::raw_sql("INSERT INTO sessions DEFAULT VALUES; INSERT INTO sessions(user_id,flash_message,flash_type) VALUES(gen_random_uuid(),'hi','info');
+ ALTER TABLE sessions DISABLE TRIGGER update_sessions_updated_at; UPDATE sessions SET updated_at=now()-interval '30 days'; ALTER TABLE sessions ENABLE TRIGGER update_sessions_updated_at").execute(&p).await.unwrap();
+    let snapshot = || {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT row_to_json(s)::text,xmin::text FROM sessions s ORDER BY session_id",
+        )
+        .fetch_all(&p)
+    };
+    let rows = snapshot().await.unwrap();
+    assert_eq!(rows.len(), 2);
+    for _ in 0..2 {
+        check_schema(&p).await.unwrap();
+        assert_eq!(rows, snapshot().await.unwrap());
+        check_schema_for(&p, &[Group::Sessions]).await.unwrap();
+        assert_eq!(rows, snapshot().await.unwrap());
+    }
+}
+#[tokio::test]
+async fn session_contract_detects_column_drift() {
+    use cja::contract::{check_statements, for_groups};
+    for column in ["user_id", "flash_message", "flash_type"] {
+        for drop_column in [true, false] {
+            let (p, _guard) = migrated_db().await;
+            let user = column == "user_id";
+            let action = if drop_column {
+                format!("DROP COLUMN {column}")
+            } else if user {
+                "DROP CONSTRAINT sessions_user_id_not_nil, ALTER user_id TYPE text USING user_id::text".into()
+            } else {
+                format!("ALTER {column} TYPE varchar")
+            };
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE sessions {action}"
+            )))
+            .execute(&p)
+            .await
+            .unwrap();
+            check_statements(
+                &p,
+                for_groups(&[Group::Sessions])
+                    .filter(|s| matches!(s.name, "sessions.prune" | "sessions.touch")),
+            )
+            .await
+            .unwrap();
+            for groups in [
+                &[Group::Jobs][..],
+                &[Group::Crons],
+                &[Group::Jobs, Group::Crons],
+            ] {
+                check_schema_for(&p, groups).await.unwrap();
+            }
+            for result in [
+                check_schema(&p).await,
+                check_schema_for(&p, &[Group::Sessions]).await,
+            ] {
+                let (_, text) = mismatch_text(&result.unwrap_err());
+                let names = if user {
+                    ["load", "create", "login_fresh", "rotate_insert"]
+                } else {
+                    ["rotate_take", "rotate_insert", "set_flash", "lock_flash"]
+                };
+                for name in names {
+                    assert!(text.contains(&format!("sessions.{name}")), "{text}");
+                }
+                assert!(text.contains(column), "{text}");
+                if !user && drop_column {
+                    assert!(text.contains("sessions.clear_flash"), "{text}");
+                }
+                if !drop_column {
+                    for ty in ["text", if user { "uuid" } else { "varchar" }] {
+                        assert!(text.to_lowercase().contains(ty), "{text}");
+                    }
+                }
+            }
+        }
+    }
+    let (p, _guard) = migrated_db().await;
+    sqlx::query("ALTER TABLE jobs DROP COLUMN error_count")
+        .execute(&p)
+        .await
+        .unwrap();
+    check_schema_for(&p, &[Group::Sessions]).await.unwrap();
 }
