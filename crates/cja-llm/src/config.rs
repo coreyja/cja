@@ -12,8 +12,8 @@ use std::time::Duration;
 use url::Url;
 
 use crate::{
-    DEFAULT_CONNECT_TIMEOUT, DEFAULT_GATEWAY_URL, DEFAULT_REQUEST_TIMEOUT,
-    DEFAULT_STREAM_IDLE_TIMEOUT, Error,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_GATEWAY_URL, DEFAULT_MAX_SUCCESS_BODY,
+    DEFAULT_REQUEST_TIMEOUT, DEFAULT_STREAM_IDLE_TIMEOUT, Error,
 };
 
 /// How cja-llm's connections reach the gateway.
@@ -90,6 +90,12 @@ pub struct LlmConfig {
     pub request_timeout: Duration,
     /// Per-chunk budget once a streamed body starts. Default 60s.
     pub stream_idle_timeout: Duration,
+    /// Byte cap on a buffered (non-streaming) 2xx reply body, enforced while
+    /// reading: a body over the cap fails terminally with
+    /// [`crate::Error::ResponseTooLarge`] instead of being collected
+    /// unbounded; the reader stops at cap + 1, so memory stays bounded. A
+    /// body of exactly this many bytes succeeds.
+    pub max_success_body: usize,
     pub retries: RetryPolicy,
 }
 
@@ -102,6 +108,7 @@ impl std::fmt::Debug for LlmConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
             .field("stream_idle_timeout", &self.stream_idle_timeout)
+            .field("max_success_body", &self.max_success_body)
             .field("retries", &self.retries)
             .finish()
     }
@@ -117,6 +124,7 @@ impl LlmConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
+            max_success_body: DEFAULT_MAX_SUCCESS_BODY,
             retries: RetryPolicy::default(),
         }
     }
@@ -223,6 +231,13 @@ impl LlmConfig {
     #[must_use]
     pub fn stream_idle_timeout(mut self, timeout: Duration) -> Self {
         self.stream_idle_timeout = timeout;
+        self
+    }
+
+    /// Override the buffered success-body cap.
+    #[must_use]
+    pub fn max_success_body(mut self, cap: usize) -> Self {
+        self.max_success_body = cap;
         self
     }
 
@@ -345,12 +360,14 @@ mod tests {
             .connect_timeout(Duration::from_millis(250))
             .request_timeout(Duration::from_millis(250))
             .stream_idle_timeout(Duration::from_millis(250))
+            .max_success_body(1024)
             .retries(RetryPolicy {
                 max_attempts: 1,
                 ..RetryPolicy::default()
             });
         assert_eq!(config.app_name, "app");
         assert_eq!(config.connect_timeout, Duration::from_millis(250));
+        assert_eq!(config.max_success_body, 1024);
         assert_eq!(config.retries.max_attempts, 1);
     }
 

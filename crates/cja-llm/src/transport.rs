@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::StreamExt as _;
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use rig_core::http_client::{
@@ -31,6 +31,11 @@ pub(crate) const CONNECT_MARKER: &str = "cja-llm transport connect:";
 /// Marker prefix on [`TransportError::Timeout`]. Like [`CONNECT_MARKER`], the
 /// classifier depends on this exact string.
 pub(crate) const TIMEOUT_MARKER: &str = "cja-llm transport timeout:";
+
+/// Marker prefix on [`TransportError::BodyLimit`]. Like the other markers,
+/// the classifier in `error.rs` matches this substring in rig's relayed
+/// error text; keep it stable.
+pub(crate) const BODY_LIMIT_MARKER: &str = "cja-llm transport body-limit:";
 
 /// Key-shaped headers that never leave the process. The middleware
 /// ([`GatewayHeaders`]) removes rig's placeholder `authorization`; this list
@@ -72,6 +77,17 @@ pub(crate) enum TransportError {
         "cja-llm transport timeout: request exceeded its deadline after the request was sent ({0:?} budget; the gateway may still bill the attempt)"
     )]
     Timeout(Duration),
+    /// A 2xx reply's body exceeded the success-body cap while being read.
+    /// The call completed upstream (and may be billed); the reader stopped
+    /// at cap + 1 bytes, never draining the remainder. Terminal.
+    #[error(
+        "cja-llm transport body-limit: the reply body exceeded the {cap}-byte success-body cap; the attempt is not retried"
+    )]
+    BodyLimit {
+        /// The configured cap in bytes — the only value in the message,
+        /// never body content.
+        cap: usize,
+    },
 }
 
 /// rig middleware applied at the transport boundary: strip rig's placeholder
@@ -119,6 +135,7 @@ struct Inner {
     connect_timeout: Duration,
     request_timeout: Duration,
     stream_idle_timeout: Duration,
+    max_success_body: usize,
     retries: RetryPolicy,
     user_agent: http::HeaderValue,
 }
@@ -167,6 +184,7 @@ impl GatewayHttp {
                 connect_timeout: config.connect_timeout,
                 request_timeout: config.request_timeout,
                 stream_idle_timeout: config.stream_idle_timeout,
+                max_success_body: config.max_success_body,
                 retries: config.retries.clone(),
                 user_agent: http::HeaderValue::from_str(&format!(
                     "cja-llm/{}",
@@ -345,8 +363,10 @@ struct DeadlineElapsed;
 /// Reads a non-success reply's body — capped at [`MAX_ERROR_BODY`] bytes
 /// *while reading*, so a huge error envelope is never buffered unbounded —
 /// and its seconds-form `Retry-After`, for status classification.
-/// `Err(DeadlineElapsed)` when the total deadline expires first: the
-/// status head alone is not a complete reply.
+/// `Err(DeadlineElapsed)` only when the read times out
+/// ([`CapEnd::TimedOut`]): a body end, a buffer that filled to the cap,
+/// or a mid-body read error all classify by the status head that arrived
+/// (the connection is torn down by the caller either way).
 async fn read_error_body(
     response: http::Response<Incoming>,
     deadline: tokio::time::Instant,
@@ -363,41 +383,67 @@ async fn read_error_body(
     // `String::truncate` at a non-char boundary does. The first 64 KiB
     // carries every discriminator the classifier needs (`error`/`type` are
     // top-level fields of the gateway and Bifrost envelopes).
-    let (bytes, timed_out) = read_capped(body, deadline).await;
-    if timed_out {
+    let (bytes, end) = read_capped(body, deadline, MAX_ERROR_BODY).await;
+    if matches!(end, CapEnd::TimedOut) {
         return Err(DeadlineElapsed);
     }
     let text = String::from_utf8_lossy(&bytes).into_owned();
     Ok((text, parts.headers, retry_after))
 }
 
-/// Reads up to [`MAX_ERROR_BODY`] bytes of a body, stopping at the cap.
-/// Returns the bytes read and whether the deadline elapsed before the body
-/// ended. Body end and read errors both count as ended: the connection is
+/// How a capped body read ended. `Ended` covers both a clean body end
+/// and the buffer reaching the read limit: the bytes returned (never
+/// more than the limit) are all this read will produce, and a caller
+/// that must know whether the body continued past the limit reads with
+/// `limit = cap + 1` and checks the byte count.
+enum CapEnd {
+    /// The stream ended, or the buffer filled to the read limit.
+    Ended,
+    /// The body stream errored mid-read; the bytes read so far are
+    /// returned alongside.
+    ReadError(hyper::Error),
+    /// The deadline elapsed before the read finished.
+    TimedOut,
+}
+
+/// Reads up to `limit` bytes of a body, stopping at the limit, and
+/// returns the bytes read (never more than `limit`) plus how the read
+/// ended ([`CapEnd`]). The loop never polls again once the buffer holds
+/// `limit` bytes, so nothing past the limit is buffered or read. A clean
+/// body end and a buffer that filled to the limit are both [`CapEnd::Ended`];
+/// the error path treats a mid-read error as ended too — the connection is
 /// torn down by the caller either way, so not draining it is fine — a
 /// read-failure body is still classified by the status head that arrived,
 /// while a deadline expiry is the caller's timeout instead.
-async fn read_capped(body: Incoming, deadline: tokio::time::Instant) -> (Bytes, bool) {
+async fn read_capped(
+    body: Incoming,
+    deadline: tokio::time::Instant,
+    limit: usize,
+) -> (Bytes, CapEnd) {
     let mut stream = http_body_util::BodyStream::new(body);
     let mut buf: Vec<u8> = Vec::new();
-    let mut timed_out = false;
-    while buf.len() < MAX_ERROR_BODY {
+    let mut end = CapEnd::Ended;
+    while buf.len() < limit {
         match tokio::time::timeout_at(deadline, stream.next()).await {
             Ok(Some(Ok(frame))) => {
                 let Ok(data) = frame.into_data() else {
                     continue; // trailers carry no classification content
                 };
-                let remaining = MAX_ERROR_BODY - buf.len();
+                let remaining = limit - buf.len();
                 buf.extend_from_slice(&data[..data.len().min(remaining)]);
             }
-            Ok(Some(Err(_)) | None) => break,
+            Ok(Some(Err(error))) => {
+                end = CapEnd::ReadError(error);
+                break;
+            }
+            Ok(None) => break, // end stays Ended
             Err(_elapsed) => {
-                timed_out = true;
+                end = CapEnd::TimedOut;
                 break;
             }
         }
     }
-    (Bytes::from(buf), timed_out)
+    (Bytes::from(buf), end)
 }
 
 /// The gateway body for a streamed 2xx reply, as rig's `BoxedStream`: each
@@ -848,7 +894,8 @@ async fn run_attempt(
 }
 
 /// The success half of an attempt: buffer the body (unary) under the
-/// deadline, or hand the live stream back (streaming).
+/// deadline, capped at `max_success_body`, or hand the live stream back
+/// (streaming).
 #[expect(clippy::too_many_arguments, reason = "attempt state run_attempt owns")]
 async fn finish_success(
     inner: &Inner,
@@ -869,9 +916,18 @@ async fn finish_success(
     match mode {
         Mode::Unary => {
             let (response_parts, incoming) = response.into_parts();
-            match tokio::time::timeout_at(deadline, incoming.collect()).await {
-                Ok(Ok(collected)) => {
-                    let bytes = collected.to_bytes();
+            // Read with limit = cap + 1 (saturating so usize::MAX means
+            // "no cap" instead of wrapping to 0): a buffer that reaches
+            // the limit holds cap + 1 bytes, which is itself proof the
+            // body exceeded the cap — no post-fill poll, and nothing
+            // past the limit is buffered. Per-poll `timeout_at(deadline,
+            // ...)` inside `read_capped` is equivalent to the old single
+            // outer `timeout_at` over `collect()`: same absolute
+            // deadline, sequential polls.
+            let limit = inner.max_success_body.saturating_add(1);
+            let (bytes, end) = read_capped(incoming, deadline, limit).await;
+            match end {
+                CapEnd::Ended if bytes.len() <= inner.max_success_body => {
                     let usage = response_usage(&bytes);
                     drop(sender);
                     drop(driver);
@@ -887,14 +943,26 @@ async fn finish_success(
                         },
                     }
                 }
-                Ok(Err(error)) => {
+                // The buffer reached cap + 1 bytes: the body is over the
+                // cap. The prefix bytes are dropped unlogged — no body
+                // content in the error, the span, or anywhere else.
+                CapEnd::Ended => {
+                    drop(sender);
+                    AttemptResult::Terminal {
+                        error: HttpError::instance(TransportError::BodyLimit {
+                            cap: inner.max_success_body,
+                        }),
+                        data,
+                    }
+                }
+                CapEnd::ReadError(error) => {
                     drop(sender);
                     AttemptResult::Terminal {
                         error: HttpError::instance(error),
                         data,
                     }
                 }
-                Err(_elapsed) => {
+                CapEnd::TimedOut => {
                     drop(sender);
                     AttemptResult::Terminal {
                         error: HttpError::instance(TransportError::Timeout(inner.request_timeout)),
