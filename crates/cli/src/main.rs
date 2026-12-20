@@ -1178,7 +1178,7 @@ impl AppSession for SiteSession {
         session_id: uuid::Uuid,
     ) -> cja::Result<Option<Self>> {
         let inner = sqlx::query_as::<_, CJASession>(
-            "SELECT session_id, created_at, updated_at FROM sessions WHERE session_id = $1",
+            "SELECT session_id, user_id, created_at, updated_at FROM sessions WHERE session_id = $1",
         )
         .bind(session_id)
         .fetch_optional(pool)
@@ -1189,7 +1189,7 @@ impl AppSession for SiteSession {
 
     async fn create(pool: &sqlx::PgPool) -> cja::Result<Self> {
         let inner = sqlx::query_as::<_, CJASession>(
-            "INSERT INTO sessions DEFAULT VALUES RETURNING session_id, created_at, updated_at",
+            "INSERT INTO sessions DEFAULT VALUES RETURNING session_id, user_id, created_at, updated_at",
         )
         .fetch_one(pool)
         .await?;

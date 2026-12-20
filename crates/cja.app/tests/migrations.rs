@@ -143,7 +143,7 @@ async fn setup_db_pool_success_path_releases_the_migration_lock(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(rows, 11);
+    assert_eq!(rows, 13);
     let heartbeats: Option<String> =
         sqlx::query_scalar("SELECT to_regclass('public.heartbeats')::text")
             .fetch_one(&pool)
@@ -277,7 +277,7 @@ async fn concurrent_boot_scenario(
         .fetch_one(pool)
         .await
         .map_err(|e| e.to_string())?;
-    if at_version != 1 || total != 12 {
+    if at_version != 1 || total != 13 {
         return Err(format!(
             "ledger wrong: {at_version} at CIC version, {total} total"
         ));
@@ -441,7 +441,7 @@ async fn retained_pool_failure_path_leaks_lock(pool: PgPool) {
 
 #[sqlx::test(migrator = "cja_site::MIGRATOR")]
 async fn combined_migrator_applies_cja_and_app_schema_under_sqlx_test(pool: PgPool) {
-    for table in ["jobs", "heartbeats", "demo_users"] {
+    for table in ["jobs", "heartbeats", "demo_users", "example_users"] {
         let found: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
             .bind(format!("public.{table}"))
             .fetch_one(&pool)
@@ -453,5 +453,5 @@ async fn combined_migrator_applies_cja_and_app_schema_under_sqlx_test(pool: PgPo
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(rows, 11);
+    assert_eq!(rows, 13);
 }

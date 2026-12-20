@@ -1,6 +1,10 @@
+//! Login rotates the private cookie to prevent session fixation. Only creation time and
+//! one-shot flash survive rotation. Pruning deletes both identity and flash with the row.
 use axum::extract::FromRequestParts;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use uuid::Uuid;
 
 use crate::app_state::AppState;
 
@@ -98,7 +102,6 @@ pub async fn prune(pool: &sqlx::PgPool, idle: std::time::Duration) -> crate::Res
 ///     inner: CJASession,
 ///     
 ///     // Add custom fields for your application
-///     user_id: Option<i32>,
 ///     theme: String,
 ///     last_page_visited: Option<String>,
 /// }
@@ -107,6 +110,7 @@ pub async fn prune(pool: &sqlx::PgPool, idle: std::time::Duration) -> crate::Res
 pub struct CJASession {
     /// Unique identifier for this session
     pub session_id: uuid::Uuid,
+    pub user_id: Option<uuid::Uuid>,
     /// Timestamp of last activity. Bumped by the `update_sessions_updated_at`
     /// DB trigger on every UPDATE; the `Session` extractor refreshes it at
     /// most once per [`ACTIVITY_REFRESH_MIN_INTERVAL`] while the session is
@@ -211,7 +215,7 @@ pub struct CJASession {
 /// #[derive(Debug, Clone)]
 /// struct UserSession {
 ///     inner: CJASession,
-///     user_id: Option<i32>,
+///     theme: String,
 ///     preferences: serde_json::Value,
 /// }
 ///
@@ -221,7 +225,7 @@ pub struct CJASession {
 ///         // Query your session data including any custom fields
 ///         // In a real app, you'd have extended the sessions table with these columns
 ///         let row = sqlx::query_as::<_, CJASession>(
-///             "SELECT session_id, created_at, updated_at FROM sessions WHERE session_id = $1"
+///             "SELECT session_id, user_id, created_at, updated_at FROM sessions WHERE session_id = $1"
 ///         )
 ///         .bind(session_id)
 ///         .fetch_optional(pool)
@@ -233,21 +237,21 @@ pub struct CJASession {
 ///         // In a real app, you'd query your extended session data here
 ///         Ok(row.map(|inner| Self {
 ///             inner,
-///             user_id: None,
+///             theme: String::new(),
 ///             preferences: serde_json::json!({}),
 ///         }))
 ///     }
 ///
 ///     async fn create(pool: &sqlx::PgPool) -> cja::Result<Self> {
 ///         let row = sqlx::query_as::<_, CJASession>(
-///             "INSERT INTO sessions DEFAULT VALUES RETURNING session_id, created_at, updated_at"
+///             "INSERT INTO sessions DEFAULT VALUES RETURNING session_id, user_id, created_at, updated_at"
 ///         )
 ///         .fetch_one(pool)
 ///         .await?;
 ///         
 ///         Ok(Self {
 ///             inner: row,
-///             user_id: None,
+///             theme: String::new(),
 ///             preferences: serde_json::json!({}),
 ///         })
 ///     }
@@ -255,7 +259,7 @@ pub struct CJASession {
 ///     fn from_inner(inner: CJASession) -> Self {
 ///         Self {
 ///             inner,
-///             user_id: None,
+///             theme: String::new(),
 ///             preferences: serde_json::json!({}),
 ///         }
 ///     }
@@ -274,13 +278,13 @@ pub struct CJASession {
 /// # use cja::server::session::{AppSession, CJASession};
 /// #
 /// # #[derive(Debug, Clone)]
-/// # struct UserSession { inner: CJASession, user_id: Option<i32> }
+/// # struct UserSession { inner: CJASession, theme: String }
 /// #
 /// # #[async_trait::async_trait]
 /// # impl AppSession for UserSession {
 /// #     async fn from_db(_: &sqlx::PgPool, _: uuid::Uuid) -> cja::Result<Option<Self>> { todo!() }
 /// #     async fn create(_: &sqlx::PgPool) -> cja::Result<Self> { todo!() }
-/// #     fn from_inner(inner: CJASession) -> Self { Self { inner, user_id: None } }
+/// #     fn from_inner(inner: CJASession) -> Self { Self { inner, theme: String::new() } }
 /// #     fn inner(&self) -> &CJASession { &self.inner }
 /// # }
 ///
@@ -289,7 +293,7 @@ pub struct CJASession {
 /// ) -> impl IntoResponse {
 ///     format!("Session ID: {}, User: {:?}",
 ///             session.session_id(),
-///             session.user_id)
+///             session.inner.user_id)
 /// }
 /// ```
 #[async_trait::async_trait]
@@ -348,7 +352,7 @@ pub trait AppSession: Sized {
 /// # #[derive(Debug, Clone)]
 /// # struct UserSession {
 /// #     inner: CJASession,
-/// #     user_id: Option<i32>,
+/// #     theme: String,
 /// #     login_count: i32,
 /// # }
 /// #
@@ -357,7 +361,7 @@ pub trait AppSession: Sized {
 /// #     async fn from_db(_: &sqlx::PgPool, _: uuid::Uuid) -> cja::Result<Option<Self>> { todo!() }
 /// #     async fn create(_: &sqlx::PgPool) -> cja::Result<Self> { todo!() }
 /// #     fn from_inner(inner: CJASession) -> Self {
-/// #         Self { inner, user_id: None, login_count: 0 }
+/// #         Self { inner, theme: String::new(), login_count: 0 }
 /// #     }
 /// #     fn inner(&self) -> &CJASession { &self.inner }
 /// # }
@@ -365,22 +369,10 @@ pub trait AppSession: Sized {
 /// async fn profile_handler(
 ///     Session(session): Session<UserSession>
 /// ) -> impl IntoResponse {
-///     match session.user_id {
+///     match session.inner.user_id {
 ///         Some(id) => format!("Welcome back, user {}! Login count: {}", id, session.login_count),
 ///         None => "Please log in".to_string(),
 ///     }
-/// }
-///
-/// async fn login_handler(
-///     Session(mut session): Session<UserSession>,
-///     // ... other extractors for login data
-/// ) -> impl IntoResponse {
-///     // After successful authentication:
-///     session.user_id = Some(123);
-///     session.login_count += 1;
-///     // Don't forget to save the session!
-///     
-///     "Logged in successfully"
 /// }
 ///
 /// # #[derive(Clone)]
@@ -393,7 +385,6 @@ pub trait AppSession: Sized {
 /// # fn app() -> Router {
 /// let app = Router::new()
 ///     .route("/profile", get(profile_handler))
-///     .route("/login", get(login_handler))
 ///     .with_state(MyAppState);
 /// # app
 /// # }
@@ -452,7 +443,7 @@ impl<A: AppState + Send + Sync, S: AppSession + Send + Sync> FromRequestParts<A>
 /// Refresh `updated_at` at most once per [`ACTIVITY_REFRESH_MIN_INTERVAL`]
 /// so [`prune`] measures real activity. Best-effort: a failure is logged,
 /// never fatal for the request (pinned by `failed_activity_refresh_...`).
-async fn touch_if_stale(pool: &sqlx::PgPool, session: &CJASession) {
+pub(super) async fn touch_if_stale(pool: &sqlx::PgPool, session: &CJASession) {
     if session.updated_at + ACTIVITY_REFRESH_MIN_INTERVAL > jiff::Timestamp::now() {
         return;
     }
@@ -464,4 +455,152 @@ async fn touch_if_stale(pool: &sqlx::PgPool, session: &CJASession) {
     if let Err(err) = refreshed {
         tracing::warn!("session activity refresh failed (non-fatal): {err:#}");
     }
+}
+
+impl CJASession {
+    /// Read an existing session without minting or refreshing it.
+    pub async fn load(pool: &PgPool, session_id: Uuid) -> crate::Result<Option<Self>> {
+        Ok(sqlx::query_as(crate::contract::SESSIONS_LOAD)
+            .bind(session_id)
+            .fetch_optional(pool)
+            .await?)
+    }
+    /// Create an anonymous session.
+    pub async fn create(pool: &PgPool) -> crate::Result<Self> {
+        Ok(sqlx::query_as(crate::contract::SESSIONS_CREATE)
+            .fetch_one(pool)
+            .await?)
+    }
+}
+#[async_trait::async_trait]
+impl AppSession for CJASession {
+    async fn from_db(pool: &PgPool, id: Uuid) -> crate::Result<Option<Self>> {
+        Self::load(pool, id).await
+    }
+    async fn create(pool: &PgPool) -> crate::Result<Self> {
+        Self::create(pool).await
+    }
+    fn from_inner(inner: Self) -> Self {
+        inner
+    }
+    fn inner(&self) -> &Self {
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Flash {
+    pub message: String,
+    pub kind: String,
+}
+pub const FLASH_TYPE_SUCCESS: &str = "success";
+pub const FLASH_TYPE_INFO: &str = "info";
+pub const FLASH_TYPE_WARNING: &str = "warning";
+pub const FLASH_TYPE_ERROR: &str = "error";
+
+/// Replace the pending message on a live session.
+pub async fn set_flash(
+    pool: &PgPool,
+    session_id: Uuid,
+    flash_type: &str,
+    message: impl Into<String>,
+) -> crate::Result<()> {
+    let result = sqlx::query(crate::contract::SESSIONS_SET_FLASH)
+        .bind(session_id)
+        .bind(message.into())
+        .bind(flash_type)
+        .execute(pool)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(sqlx::Error::RowNotFound.into());
+    }
+    Ok(())
+}
+
+/// Consume once across concurrent requests. An empty read leaves activity unchanged.
+pub async fn take_flash(pool: &PgPool, session_id: Uuid) -> crate::Result<Option<Flash>> {
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query_as::<_, (String, Option<String>)>(crate::contract::SESSIONS_LOCK_FLASH)
+        .bind(session_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if row.is_some() {
+        sqlx::query(crate::contract::SESSIONS_CLEAR_FLASH)
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(row.map(|(message, kind)| Flash {
+        message,
+        kind: kind.unwrap_or_default(),
+    }))
+}
+
+/// The prior session was pruned or already consumed by another request.
+#[derive(Debug)]
+pub struct StaleSession;
+impl std::fmt::Display for StaleSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("session no longer exists")
+    }
+}
+impl std::error::Error for StaleSession {}
+
+pub(super) fn cookie_id<A: AppState>(jar: &CookieJar<A>) -> Option<Uuid> {
+    jar.get(SESSION_COOKIE_NAME)?.value().parse().ok()
+}
+
+/// Call only after independent CSRF and credential verification. An absent or
+/// malformed cookie starts a fresh login. A parsed ID must be consumed once.
+pub async fn login<A: AppState>(
+    state: &A,
+    jar: &CookieJar<A>,
+    user_id: Uuid,
+) -> crate::Result<CJASession> {
+    if user_id.is_nil() {
+        return Err(color_eyre::eyre::eyre!("nil user ID"));
+    }
+    let session = if let Some(id) = cookie_id(jar) {
+        let mut tx = state.db().begin().await?;
+        let prior = sqlx::query_as::<_, (jiff_sqlx::Timestamp, Option<String>, Option<String>)>(
+            crate::contract::SESSIONS_ROTATE_TAKE,
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((created, message, kind)) = prior else {
+            tx.rollback().await?;
+            return Err(StaleSession.into());
+        };
+        let new = sqlx::query_as::<_, CJASession>(crate::contract::SESSIONS_ROTATE_INSERT)
+            .bind(user_id)
+            .bind(created)
+            .bind(message)
+            .bind(kind)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        new
+    } else {
+        sqlx::query_as(crate::contract::SESSIONS_LOGIN_FRESH)
+            .bind(user_id)
+            .fetch_one(state.db())
+            .await?
+    };
+    save_session_cookie(jar, session.session_id);
+    Ok(session)
+}
+
+/// Verify form CSRF against the live row first. Without a usable cookie
+/// this leaves the browser untouched.
+pub async fn logout<A: AppState>(state: &A, jar: &CookieJar<A>) -> crate::Result<()> {
+    if let Some(id) = cookie_id(jar) {
+        sqlx::query(crate::contract::SESSIONS_LOGOUT)
+            .bind(id)
+            .execute(state.db())
+            .await?;
+        clear_session_cookie(jar);
+    }
+    Ok(())
 }

@@ -6,6 +6,7 @@ use cja::{
 
 mod demo;
 mod demo_logging;
+mod example;
 mod heartbeat;
 mod routes;
 mod templates;
@@ -13,6 +14,7 @@ cja::include_assets!(site_assets);
 
 #[derive(Clone)]
 pub(crate) struct AppState {
+    example_password: Option<String>,
     demo: std::sync::Arc<demo::Demo>,
     db: sqlx::PgPool,
     cookie_key: CookieKey,
@@ -26,9 +28,20 @@ impl AppState {
         let db = cja_site::db::setup_db_pool(&database_url).await?;
         let cookie_key = CookieKey::from_env_or_generate()?;
         let error_detail = cja::server::error::error_detail_from_env();
+        let demo = demo::Demo::from_env()?;
+        let configured = match std::env::var("EXAMPLE_DEMO_PASSWORD") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => {
+                return Err(color_eyre::eyre::eyre!(
+                    "EXAMPLE_DEMO_PASSWORD must be Unicode"
+                ));
+            }
+        };
 
         Ok(Self {
-            demo: std::sync::Arc::new(demo::Demo::from_env()?),
+            example_password: example::password(demo.origin(), configured),
+            demo: demo.into(),
             db,
             cookie_key,
             heartbeat_schedule,

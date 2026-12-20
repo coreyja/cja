@@ -426,13 +426,13 @@ mod tests {
         let cja = sqlx::migrate!("./migrations");
         let merged = combined_migrator(&sqlx::migrate!("./migrations")).unwrap();
         assert_eq!(merged.iter().count(), cja.iter().count());
-        assert_eq!(merged.iter().count(), 12);
+        assert_eq!(merged.iter().count(), 13);
         let fwd: Vec<i64> = merged
             .iter()
             .filter(|m| !m.migration_type.is_down_migration())
             .map(|m| m.version)
             .collect();
-        assert_eq!(fwd.len(), 9);
+        assert_eq!(fwd.len(), 10);
         assert!(fwd.windows(2).all(|w| w[0] < w[1]));
         assert!(merged.ignore_missing);
     }
@@ -522,7 +522,7 @@ mod tests {
         ]);
         let merged = combined_migrator(&app).unwrap();
         let versions: Vec<i64> = merged.iter().map(|m| m.version).collect();
-        assert_eq!(versions.len(), 15);
+        assert_eq!(versions.len(), 16);
         assert!(versions.windows(2).all(|w| w[0] <= w[1]));
         assert_eq!(versions[0], 20_200_101_000_000);
         assert_eq!(*versions.last().unwrap(), 20_990_101_000_000);
@@ -566,6 +566,6 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(rows, 10);
+        assert_eq!(rows, 11);
     }
 }
