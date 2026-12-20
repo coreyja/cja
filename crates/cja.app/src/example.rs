@@ -220,6 +220,7 @@ mod tests {
         http::Request,
     };
     use cja::server::cookies::CookieKey;
+    use scraper::{ElementRef, Html, Selector};
     use sqlx::PgPool;
     use tower::ServiceExt as _;
     const LOCAL: &str = "http://localhost:3000";
@@ -247,6 +248,19 @@ mod tests {
         headers: HeaderMap,
         body: String,
     }
+    struct PostForm {
+        action: String,
+        body: String,
+    }
+    fn one<'a>(parent: ElementRef<'a>, selector: &str) -> ElementRef<'a> {
+        let query = Selector::parse(selector).unwrap();
+        let mut matches = parent.select(&query);
+        let element = matches
+            .next()
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        assert!(matches.next().is_none(), "duplicate {selector}");
+        element
+    }
     impl Page {
         fn redirect(&self, path: &str) {
             assert_eq!(self.status, 303);
@@ -256,14 +270,33 @@ mod tests {
             assert_eq!(self.status, status);
             assert!(!self.headers.contains_key("set-cookie"));
         }
-        fn token(&self) -> &str {
-            self.body
-                .split_once("name=\"csrf\" value=\"")
-                .unwrap()
-                .1
-                .split('"')
-                .next()
-                .unwrap()
+        fn post_form(&self, expected_action: &str) -> PostForm {
+            let document = Html::parse_fragment(&self.body);
+            let form = one(document.root_element(), "form");
+            assert_eq!(form.attr("method"), Some("post"));
+            let action = form.attr("action").expect("missing form action");
+            assert_eq!(action, expected_action);
+
+            let input = |name: &str, kind: &str| {
+                let field = one(form, &format!("input[name={name}]"));
+                assert_eq!(field.attr("type").unwrap_or("text"), kind, "{name}");
+                assert!(field.attr("disabled").is_none(), "{name} is disabled");
+                field
+            };
+            let token = input("csrf", "hidden")
+                .attr("value")
+                .expect("missing CSRF token");
+            let body = if action == "/example/login" {
+                input("name", "text");
+                input("password", "password");
+                format!("{GOOD}&csrf={token}")
+            } else {
+                format!("csrf={token}")
+            };
+            PostForm {
+                action: action.to_owned(),
+                body,
+            }
         }
     }
     async fn rows(p: &PgPool) -> Vec<String> {
@@ -339,12 +372,12 @@ mod tests {
                 .unwrap();
             (value.split(';').next().unwrap().into(), id)
         }
-        async fn start(&self, old: &str) -> (String, Uuid, String) {
+        async fn start(&self, old: &str) -> (String, Uuid, PostForm) {
             let r = self.send(LOGIN, old, None, &[]).await;
             assert_eq!(r.status, 200);
             assert_eq!(r.headers[CACHE_CONTROL], "no-store");
             let (c, id) = self.issued(&r);
-            (c, id, format!("{GOOD}&csrf={}", r.token()))
+            (c, id, r.post_form("/example/login"))
         }
         async fn sign_in(&self, p: &PgPool, old: &str) -> (String, Uuid) {
             let (c, id, form) = self.start(old).await;
@@ -352,7 +385,9 @@ mod tests {
                 CJASession::load(p, id).await.unwrap().unwrap().user_id,
                 None
             );
-            let r = self.send(LOGIN, &c, Some(&form), &[LOCAL]).await;
+            let r = self
+                .send(&form.action, &c, Some(&form.body), &[LOCAL])
+                .await;
             r.redirect(ACCOUNT);
             let (next, new) = self.issued(&r);
             assert_ne!(id, new);
@@ -367,7 +402,7 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn login_rejects_untrusted_forms(p: PgPool) {
         let s = Site::new(&p, true).await;
-        let (c, _, form) = s.start("").await;
+        let (c, _, PostForm { action, body: form }) = s.start("").await;
         let (_, _, other) = s.start("").await;
         let before = rows(&p).await;
         for (cookie, data, origins) in [
@@ -378,11 +413,11 @@ mod tests {
             ("__Host-session_id=broken", form.clone(), vec![LOCAL]),
             (&c, GOOD.into(), vec![LOCAL]),
             (&c, format!("{GOOD}&csrf=wrong"), vec![LOCAL]),
-            (&c, other, vec![LOCAL]),
+            (&c, other.body, vec![LOCAL]),
             (&c, form.replace("Ada", "Bob"), vec![LOCAL]),
             (&c, form.replace("fixture-password", "wrong"), vec![LOCAL]),
         ] {
-            let r = s.send(LOGIN, cookie, Some(&data), &origins).await;
+            let r = s.send(&action, cookie, Some(&data), &origins).await;
             r.unchanged(403);
             assert!(r.body.contains("href=\"/example/login\""));
             assert_eq!(rows(&p).await, before);
@@ -396,7 +431,7 @@ mod tests {
             .execute(&p)
             .await
             .unwrap();
-        let r = s.send(LOGIN, &c, Some(&form), &[LOCAL]).await;
+        let r = s.send(&form.action, &c, Some(&form.body), &[LOCAL]).await;
         r.unchanged(403);
         assert!(r.body.contains("href=\"/example/login\""));
         assert_eq!(rows(&p).await, Vec::<String>::new());
@@ -422,7 +457,7 @@ mod tests {
             .execute(&p)
             .await
             .unwrap();
-        s.send(LOGIN, &c, Some(&form), &[LOCAL])
+        s.send(&form.action, &c, Some(&form.body), &[LOCAL])
             .await
             .unchanged(500);
         assert_eq!(rows(&p).await, before);
@@ -454,20 +489,14 @@ mod tests {
         let (c, id) = s.sign_in(&p, "").await;
         let page = s.send(ACCOUNT, &c, None, &[]).await;
         assert_eq!(page.status, 200);
+        let form = page.post_form("/example/logout");
         let before = rows(&p).await;
         let bad = mint_csrf(&s.key, Uuid::new_v4(), Some(DEMO_USER_ID));
-        s.send("/example/logout", &c, Some(&format!("csrf={bad}")), &[])
+        s.send(&form.action, &c, Some(&format!("csrf={bad}")), &[])
             .await
             .unchanged(403);
         assert_eq!(before, rows(&p).await);
-        let r = s
-            .send(
-                "/example/logout",
-                &c,
-                Some(&format!("csrf={}", page.token())),
-                &[],
-            )
-            .await;
+        let r = s.send(&form.action, &c, Some(&form.body), &[]).await;
         r.redirect(LOGIN);
         assert!(
             r.headers["set-cookie"]

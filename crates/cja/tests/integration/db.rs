@@ -643,11 +643,7 @@ async fn session_columns_reject_incompatible_schema_atomically() {
             "DROP flash_message",
         ),
         ("flash_type varchar", "flash_type", "DROP flash_type"),
-        (
-            "flash_type text NOT NULL DEFAULT 'x'",
-            "flash_type",
-            "DROP flash_type",
-        ),
+        ("flash_type text NOT NULL", "flash_type", "DROP flash_type"),
         (
             "user_id uuid DEFAULT gen_random_uuid()",
             "user_id",
@@ -677,10 +673,13 @@ async fn session_columns_reject_incompatible_schema_atomically() {
         .execute(&p)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO sessions DEFAULT VALUES")
-            .execute(&p)
-            .await
-            .unwrap();
+        // A non-null default would independently fail the migration's default check.
+        let seed = if definition.contains("NOT NULL") {
+            "INSERT INTO sessions (flash_type) VALUES ('info')"
+        } else {
+            "INSERT INTO sessions DEFAULT VALUES"
+        };
+        sqlx::query(seed).execute(&p).await.unwrap();
         if definition.contains("00000000") {
             sqlx::query("ALTER TABLE sessions ALTER user_id DROP DEFAULT")
                 .execute(&p)

@@ -216,6 +216,43 @@ async fn return_to_is_only_appended_when_safe() {
     assert_eq!(r.headers()["location"], "/test-login");
 }
 #[tokio::test]
+async fn current_user_rejects_invalid_login_paths_without_redirecting() {
+    struct QueryLogin;
+    #[async_trait::async_trait]
+    impl SessionUser for QueryLogin {
+        const LOGIN_PATH: &'static str = "/login?next=/account";
+        async fn find_by_id(_: &PgPool, _: Uuid) -> cja::Result<Option<Self>> {
+            unreachable!("anonymous request")
+        }
+    }
+    struct ProtocolRelativeLogin;
+    #[async_trait::async_trait]
+    impl SessionUser for ProtocolRelativeLogin {
+        const LOGIN_PATH: &'static str = "//evil.example/login";
+        async fn find_by_id(_: &PgPool, _: Uuid) -> cja::Result<Option<Self>> {
+            unreachable!("anonymous request")
+        }
+    }
+
+    async fn check<U: SessionUser>(state: &ProbeState) {
+        let (mut parts, ()) = Request::get("/private")
+            .header("accept", "text/html")
+            .extension(tower_cookies::Cookies::default())
+            .body(())
+            .unwrap()
+            .into_parts();
+        let Err(response) = CurrentUser::<U>::from_request_parts(&mut parts, state).await else {
+            panic!("anonymous request authenticated");
+        };
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!response.headers().contains_key("location"));
+    }
+
+    let (state, _guard) = setup().await;
+    check::<QueryLogin>(&state).await;
+    check::<ProtocolRelativeLogin>(&state).await;
+}
+#[tokio::test]
 async fn optional_user_is_anonymous_without_session_or_user() {
     let (a, _g) = setup().await;
     let id = login_session(&a, seed_user(&a).await).await;
