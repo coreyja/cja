@@ -71,6 +71,8 @@ server/
   cookies/
     cookie_key.rs  — CookieKey (from COOKIE_KEY env or auto-generated)
     cookie_jar.rs  — CookieJar Axum extractor
+  user.rs          — With postgres, SessionUser, CurrentUser and OptionalUser
+  csrf.rs          — Session and user bound HMAC form tokens
   session.rs       — With postgres: CJASession, AppSession trait, Session<A> extractor
   page.rs          — Page wrapper for HTML responses
   page/factory.rs  — Factory Axum extractor
@@ -162,6 +164,14 @@ cja::impl_job_registry!(AppState, NoopJob, CancellableDemoJob);
 The macro also uses each registered type's `MAX_RUNTIME` and `CONCURRENCY` consts to generate the required `max_runtime(name)` and `concurrency(name)`. The worker consults `max_runtime(name)` to bound each attempt and `concurrency(name)` to exclude saturated types from claims.
 
 ### `AppSession` (`server/session.rs`)
+
+The built-in `CJASession` implements `AppSession` and carries `user_id: Option<Uuid>`.
+Include it in custom row projections. Login consumes the private cookie's row
+and rotates the ID transactionally, carrying creation time and flash. Logout
+deletes the row and expires its cookie. Flash consumption locks and clears once.
+CurrentUser and OptionalUser resolve the live binding via SessionUser and refresh
+activity on success. Missing users get a redirect or 401, or None for OptionalUser.
+Database errors give 500. Passport uses its own sidecar identity.
 
 Trait for custom session types backed by the `sessions` table:
 - `from_db(pool, session_id) -> Result<Option<Self>>` (`Ok(None)` = missing row, extractor creates a session; `Err` = load failure, extractor 500s)
@@ -385,8 +395,24 @@ single authority for paused-ness.
 | Column | Type | Description |
 |--------|------|-------------|
 | `session_id` | `UUID PRIMARY KEY DEFAULT gen_random_uuid()` | Session ID |
+| `user_id` | `UUID NULL` | App identity, NULL for anonymous. CHECK rejects nil |
+| `flash_message` | `TEXT NULL` | Pending one-shot message |
+| `flash_type` | `TEXT NULL` | App-defined message kind |
 | `created_at` | `TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP` | Creation time |
 | `updated_at` | `TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP` | Auto-updated via trigger |
+
+Before applying migration `20261219120000`, back up sessions and inspect existing
+columns, defaults, dependent constraints and nil UUIDs. The three columns must
+be nullable UUID/text/text with no identity or generation and either no default
+or literal typed NULL. Only NULL means anonymous. Reconcile incompatible columns,
+nil rows or a reserved `sessions_user_id_not_nil` constraint in an operator-reviewed
+app change before retrying. Failure rolls back DDL and leaves the version unapplied.
+
+There is no down migration. For binary rollback restore the previous compatible
+library and CLI together, keep the additive schema and ledger, and test the
+previous app against them. If reversal is essential, back up data, check ownership
+and dependencies and review a separate forward migration. Never automatically
+drop app columns or constraints, edit applied migrations or delete ledger rows.
 
 The `sessions` table has an `update_updated_at_column()` trigger that automatically sets `updated_at` on updates.
 

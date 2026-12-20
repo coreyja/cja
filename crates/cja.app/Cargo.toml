@@ -30,5 +30,7 @@ workspace = true
 cja-build = { path = "../cja-build" }
 
 [dev-dependencies]
+scraper = { version = "0.27", default-features = false }
+tower-cookies = {version="0.11.0",features=["private"]}
 tower = { version = "0.5.2", features = ["util"] }
 webauthn-authenticator-rs = { version = "=0.5.5", features = ["softpasskey"] }

@@ -219,19 +219,23 @@ impl Job<AppState> for SendEmail {
                     ))
                     (feature_card(
                         "Production Server",
-                        "Axum-based HTTP server with cookie-based DB-backed sessions, structured tracing exported to Eyes, and zero-downtime reloading.",
-                        r#"fn routes(state: AppState) -> Router {
-    Router::new()
-        .route("/", get(home))
-        .route("/api/items", post(create_item))
-        .with_state(state)
-}
-// Sessions work as extractors:
-async fn home(
-    Session(session): Session<MySession>,
-) -> impl IntoResponse { /* ... */ }"#,
+                        "Axum-based HTTP server with user-aware DB-backed sessions (login rotation, flash, CSRF), structured tracing exported to Eyes, and zero-downtime reloading.",
+                        r#"async fn account(State(a): State<AppState>, CurrentUser(user): CurrentUser<AppUser>,
+                 jar: CookieJar<AppState>) -> Result<Markup, ServerError> {
+    let id = cookie_id(&jar).ok_or(sqlx::Error::RowNotFound)?;
+    let flash = session::take_flash(&a.db, id).await?;
+    let token = mint_csrf(&a.cookie_key, id, Some(user.user_id));
+    Ok(html! {
+        @if let Some(f) = flash { p { (f.message) } }
+        form method="post" action="/example/logout" {
+            input type="hidden" name="csrf" value=(token);
+            button { "Sign out" }
+        }
+    })
+}"#,
                         &server_icon(),
                     ))
+                    a href="/example/account" { "See the example" }
                 }
             }
         }

@@ -642,7 +642,10 @@ async fn a_different_or_missing_contract_source_is_unverified_not_ok() {
     assert_eq!(status.status.code(), Some(1), "{}", all(&status));
     let text = out(&status);
     assert_contract(&status, "unverified");
-    assert!(text.contains("applied: 9"), "{text}");
+    assert!(
+        text.lines().any(|line| line.trim() == "applied: 10"),
+        "{text}"
+    );
 
     // Break the schema: an unverified identity must not fall back to the
     // CLI's own contract and report a (possibly wrong) mismatch.
@@ -859,4 +862,31 @@ async fn sqlx_toml_ignored_chars_is_refused() {
     assert_eq!(output.status.code(), Some(2), "{}", all(&output));
     assert!(err(&output).contains("ignored-chars"), "{}", err(&output));
     assert_eq!(ledger(&pool).await, Ledger::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_reports_session_column_drift() {
+    let (pool, _guard, url) = scratch().await;
+    let tmp = TempDir::new().unwrap();
+    let stub_dir = full_stub(tmp.path(), "cja-stub");
+    let app = single_app(tmp.path(), &stub_dir);
+    assert!(cli(&app, &url, &["migrate", "run"]).status.success());
+    let healthy = cli(&app, &url, &["migrate", "status"]);
+    assert_eq!(healthy.status.code(), Some(0), "{}", all(&healthy));
+    assert_contract(&healthy, "OK");
+
+    cja::sqlx::query("ALTER TABLE sessions DROP COLUMN user_id")
+        .execute(&pool)
+        .await
+        .unwrap();
+    cja::sqlx::query("ALTER TABLE sessions DROP COLUMN flash_message")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let status = cli(&app, &url, &["migrate", "status"]);
+    assert_eq!(status.status.code(), Some(1), "{}", all(&status));
+    let text = out(&status);
+    assert_contract(&status, "FAILED");
+    assert!(text.contains("sessions.load"), "{text}");
+    assert!(text.contains("sessions.lock_flash"), "{text}");
 }

@@ -73,6 +73,8 @@
 //! ```
 //!
 //! Sessions are automatically created on first access and persisted via encrypted cookies.
+//! Use `Session<T>` for rows, `user::CurrentUser` or `user::OptionalUser` for authentication,
+//! `session::login`, logout and flash for transitions, and csrf for form tokens.
 //!
 //! # Multiple Hosts
 //!
@@ -127,8 +129,11 @@ pub mod routes;
 pub mod health;
 pub use health::health_router;
 
+pub mod csrf;
 #[cfg(feature = "postgres")]
 pub mod session;
+#[cfg(feature = "postgres")]
+pub mod user;
 
 pub mod trace;
 

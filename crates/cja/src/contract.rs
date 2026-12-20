@@ -244,7 +244,21 @@ pub const SESSIONS_TOUCH: &str = "UPDATE sessions SET updated_at = now() \
 
 use TypeHint::{Bool, Float8, Int4, Int8, Jsonb, Text, TextArray, Timestamptz, Uuid, UuidArray};
 
-static STATEMENTS: [ContractStatement; 19] = [
+pub const SESSIONS_LOAD: &str =
+    "SELECT session_id, user_id, created_at, updated_at FROM sessions WHERE session_id = $1";
+pub const SESSIONS_CREATE: &str =
+    "INSERT INTO sessions DEFAULT VALUES RETURNING session_id, user_id, created_at, updated_at";
+pub const SESSIONS_LOGIN_FRESH: &str = "INSERT INTO sessions (user_id) VALUES ($1) RETURNING session_id, user_id, created_at, updated_at";
+pub const SESSIONS_ROTATE_TAKE: &str =
+    "DELETE FROM sessions WHERE session_id = $1 RETURNING created_at, flash_message, flash_type";
+pub const SESSIONS_ROTATE_INSERT: &str = "INSERT INTO sessions (user_id, created_at, flash_message, flash_type) VALUES ($1, $2, $3, $4) RETURNING session_id, user_id, created_at, updated_at";
+pub const SESSIONS_LOGOUT: &str = "DELETE FROM sessions WHERE session_id = $1";
+pub const SESSIONS_SET_FLASH: &str =
+    "UPDATE sessions SET flash_message = $2, flash_type = $3 WHERE session_id = $1";
+pub const SESSIONS_LOCK_FLASH: &str = "SELECT flash_message, flash_type FROM sessions WHERE session_id = $1 AND flash_message IS NOT NULL FOR UPDATE";
+pub const SESSIONS_CLEAR_FLASH: &str = "UPDATE sessions SET flash_message = NULL, flash_type = NULL WHERE session_id = $1 AND flash_message IS NOT NULL";
+
+static STATEMENTS: [ContractStatement; 28] = [
     ContractStatement {
         name: "jobs.enqueue",
         group: Group::Jobs,
@@ -393,6 +407,93 @@ static STATEMENTS: [ContractStatement; 19] = [
         group: Group::Sessions,
         sql: SESSIONS_TOUCH,
         params: &[Uuid, Float8],
+        results: &[],
+    },
+    ContractStatement {
+        name: "sessions.load",
+        group: Group::Sessions,
+        sql: SESSIONS_LOAD,
+        params: &[Uuid],
+        results: &[
+            col("session_id", Uuid),
+            col("user_id", Uuid),
+            col("created_at", Timestamptz),
+            col("updated_at", Timestamptz),
+        ],
+    },
+    ContractStatement {
+        name: "sessions.create",
+        group: Group::Sessions,
+        sql: SESSIONS_CREATE,
+        params: &[],
+        results: &[
+            col("session_id", Uuid),
+            col("user_id", Uuid),
+            col("created_at", Timestamptz),
+            col("updated_at", Timestamptz),
+        ],
+    },
+    ContractStatement {
+        name: "sessions.login_fresh",
+        group: Group::Sessions,
+        sql: SESSIONS_LOGIN_FRESH,
+        params: &[Uuid],
+        results: &[
+            col("session_id", Uuid),
+            col("user_id", Uuid),
+            col("created_at", Timestamptz),
+            col("updated_at", Timestamptz),
+        ],
+    },
+    ContractStatement {
+        name: "sessions.rotate_take",
+        group: Group::Sessions,
+        sql: SESSIONS_ROTATE_TAKE,
+        params: &[Uuid],
+        results: &[
+            col("created_at", Timestamptz),
+            col("flash_message", Text),
+            col("flash_type", Text),
+        ],
+    },
+    ContractStatement {
+        name: "sessions.rotate_insert",
+        group: Group::Sessions,
+        sql: SESSIONS_ROTATE_INSERT,
+        params: &[Uuid, Timestamptz, Text, Text],
+        results: &[
+            col("session_id", Uuid),
+            col("user_id", Uuid),
+            col("created_at", Timestamptz),
+            col("updated_at", Timestamptz),
+        ],
+    },
+    ContractStatement {
+        name: "sessions.logout",
+        group: Group::Sessions,
+        sql: SESSIONS_LOGOUT,
+        params: &[Uuid],
+        results: &[],
+    },
+    ContractStatement {
+        name: "sessions.set_flash",
+        group: Group::Sessions,
+        sql: SESSIONS_SET_FLASH,
+        params: &[Uuid, Text, Text],
+        results: &[],
+    },
+    ContractStatement {
+        name: "sessions.lock_flash",
+        group: Group::Sessions,
+        sql: SESSIONS_LOCK_FLASH,
+        params: &[Uuid],
+        results: &[col("flash_message", Text), col("flash_type", Text)],
+    },
+    ContractStatement {
+        name: "sessions.clear_flash",
+        group: Group::Sessions,
+        sql: SESSIONS_CLEAR_FLASH,
+        params: &[Uuid],
         results: &[],
     },
 ];
@@ -758,7 +859,22 @@ mod tests {
         assert!(!jobs.is_empty());
         assert!(jobs.iter().all(|s| s.group == Group::Jobs));
         let sessions: Vec<_> = for_groups(&[Group::Sessions]).map(|s| s.name).collect();
-        assert!(sessions.contains(&"sessions.prune"));
+        assert_eq!(
+            sessions,
+            [
+                "sessions.prune",
+                "sessions.touch",
+                "sessions.load",
+                "sessions.create",
+                "sessions.login_fresh",
+                "sessions.rotate_take",
+                "sessions.rotate_insert",
+                "sessions.logout",
+                "sessions.set_flash",
+                "sessions.lock_flash",
+                "sessions.clear_flash"
+            ]
+        );
         assert!(sessions.contains(&"sessions.touch"));
         assert!(!sessions.contains(&"jobs.claim"));
         assert_eq!(for_groups(&[]).count(), 0);

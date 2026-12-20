@@ -41,6 +41,7 @@ fn settings() {
 async fn setup(p: &PgPool) -> Router {
     cja::db::migrate_all(p, &sqlx::migrate!()).await.unwrap();
     crate::routes::router(AppState {
+        example_password: None,
         db: p.clone(),
         demo: Demo::new(true, "3000").unwrap().into(),
         cookie_key: cja::server::cookies::CookieKey::from_env_or_generate().unwrap(),
