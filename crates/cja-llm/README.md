@@ -480,6 +480,10 @@ agent (`?` does it for you):
   (bounded at 10 minutes) **and bills it**, so timeouts are never retried.
 * `Connect` — dial/TLS/handshake failure or connect timeout: nothing was
   sent; retryable within the policy.
+* `ResponseTooLarge` — a 2xx reply body passed `LlmConfig::max_success_body`
+  (default 4 MiB), enforced while reading so the body is never buffered
+  unbounded (the reader stops at cap + 1). Terminal: the call completed
+  upstream and may be billed.
 * `SchemaParse` — structured output failed to parse; carries the raw text.
 
 The retry policy (`LlmConfig::retries`, default 3 attempts): connect-phase
