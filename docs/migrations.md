@@ -80,14 +80,64 @@ paths use the `Result`-returning functions.
 
 ## 4. Deleting vendored copies
 
-Byte-identical copies (arena, bookworm, eyes, formchat, hookstream, prn, shop)
+Byte-identical copies (bookworm, eyes, formchat, hookstream, prn, shop)
 may be deleted immediately or kept: the merge deduplicates both. Delete the
 copies in the same PR that adopts `connect_and_migrate` and
 `combined_migrator!`; nothing about the ledger changes, because versions are
 unchanged.
 
-For every other class, the ledger must be reconciled first. Every class shares
-this procedure.
+### Arena exception
+
+Arena's existing framework copies match cja's by version and checksum, so the
+section 1 deduplication lets Arena **delete** them while every existing ledger
+row stays intact. Arena PR #511 deletes all twelve vendored framework files,
+including `AddDeadLetterJobs` and `AddJobsPollIndex`, which Arena carried as
+`.up`/`.down` pairs and cja ships as plain `.sql` files with matching forward
+checksums.
+
+Arena owns its sessions table and omitted cja's `AddSessions`
+(`20250413182934`). The merged migrator applies that missing version even
+though later versions are already applied (see "Out-of-order pickup is safe"
+in section 5). Its table creation uses `IF NOT EXISTS`, but its unconditional
+`CREATE TRIGGER update_sessions_updated_at` would collide with Arena's
+surviving trigger of the same name, so two Arena guard migrations bracket it.
+Each guard runs its own guarded `DO $$` block; the sequence is neither one
+atomic step nor idempotent. A failure after the first guard leaves the renamed
+trigger active; a failure after the middle row leaves both triggers present.
+
+On an existing adopted database three new successful `_sqlx_migrations` rows
+appear, in ascending order, with no manual inserts or rewrites:
+
+1. Arena `20250413180000` verifies and renames `update_sessions_updated_at` on
+   `sessions` to `update_sessions_updated_at_legacy`, keeping timestamp updates
+   active.
+2. cja `20250413182934` (`AddSessions`) preserves the table and installs the
+   replacement trigger under the original name. Both triggers temporarily call
+   `update_updated_at_column()`.
+3. Arena `20250414000000` verifies both triggers and drops only the renamed
+   legacy trigger.
+
+The manual ledger reconciliation shared by the section 5 classes (Common
+preamble steps 1-6) is not part of Arena adoption or recovery: Arena's
+adoption is a pure section 1 deletion with no ledger rewrite. Step 7 still
+applies to Arena as to every deployed app: dump the ledger, diff the framework
+rows against the pinned cja's files with `sha384sum`, stop on drift, and
+rehearse the new boot on a copy. Any future ledger reconciliation is a
+separately reviewed change that follows the preamble.
+
+**Recovery is roll forward only.** From the first guard commit onward, even if
+adoption stops partway, the unmodified old binary may fail on restart with
+`VersionMissing` because it lacks the new versions. Follow the compatible
+recovery image procedure in Arena's
+[`docs/job-migrations.md`](https://github.com/BattlesnakeOfficial/arena/blob/48eb79a801c69186ee534fd1e213a8eece08f98f/docs/job-migrations.md).
+Never reverse the ledger, run guard downs, run `sqlx migrate revert`, or apply
+`AddSessions.down.sql` for Arena: that file runs `DROP TABLE IF EXISTS
+Sessions` and `DROP FUNCTION IF EXISTS update_updated_at_column()`, and that
+function is shared with users, battlesnakes, games and other tables (Arena's
+runbook, "Deployment and rollback").
+
+For every other class, the ledger must be reconciled first. Every §5 class
+shares the procedure below.
 
 ### Common preamble
 
@@ -232,8 +282,12 @@ Rules:
 
 1. Rehearse on a copy; snapshot; quiesce; ledger rewrite (if any); deploy the
    adoption PR; verify `_sqlx_migrations` and `Migration lock unlocked` in logs.
-2. Rollback: inverse guarded ledger statement first, then redeploy the old
-   binary.
+2. Rollback for the section 5 rewrites: inverse guarded ledger statement
+   first, then redeploy the old binary. This does not apply to Arena.
+3. Arena: roll forward only. After the first guard commits, the old binary may
+   fail with `VersionMissing`. Do not reverse the ledger or run any down
+   migration; recover with a compatible image per Arena's
+   `docs/job-migrations.md` (see section 4, Arena exception).
 
 ## 9. The `cja migrate` CLI
 
@@ -338,6 +392,8 @@ Postgres infers parameter types from context; if a supported Postgres version
 infers differently from the contract, the check fails loudly and the contract
 is what gets fixed.
 
-Adopting in an existing app (DEV-1354, Arena first): reconcile the schema and
-the ledger first (section 5), record the prior state, and keep the adoption
-guarded and reversible. The CLI never rewrites a ledger or edits an app.
+Adopting in an existing app: Arena follows the §4 Arena exception (roll
+forward only; recovery is a compatible image per Arena's runbook). Apps in the
+§5 classes reconcile the schema and the ledger first (section 5), record the
+prior state, and keep the ledger rewrite guarded and reversible. The CLI never
+rewrites a ledger or edits an app.
