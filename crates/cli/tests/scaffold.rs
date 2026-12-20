@@ -210,6 +210,8 @@ edition = "2021"
     Command::cargo_bin("cja")
         .unwrap()
         .arg("init")
+        .arg("--branch")
+        .arg("main")
         .current_dir(dir.path())
         .timeout(Duration::from_mins(5))
         .assert()
