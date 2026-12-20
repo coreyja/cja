@@ -1,0 +1,24 @@
+name: Rust Format
+
+on:
+  workflow_call:
+
+jobs:
+  fmt:
+    name: Check Formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # No toolchain input: install the caller's rust-toolchain.toml
+      # toolchain (stable when the repo has no file).
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: rustfmt
+          cache: false
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check

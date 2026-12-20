@@ -1,0 +1,74 @@
+name: SQLx Check
+
+on:
+  workflow_call:
+    inputs:
+      db-name:
+        description: Database name for the Postgres service
+        required: false
+        type: string
+        default: test_db
+      postgres-version:
+        description: Postgres image tag for the service container
+        required: false
+        type: string
+        default: "16"
+      migrate-command:
+        description: Command that applies migrations before the prepare check
+        required: false
+        type: string
+        default: "sqlx migrate run"
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  sqlx-check:
+    name: SQLx Offline Cache
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:${{ inputs.postgres-version }}
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ${{ inputs.db-name }}
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/${{ inputs.db-name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      # Pinned to the SQLx version cja targets, with the sqlx-toml feature so
+      # the CLI reads sqlx.toml's type overrides (sqlx-cli 0.9 drops that
+      # feature from the --no-default-features set). --locked installs from
+      # the CLI's published Cargo.lock so an upstream crates.io publish
+      # can't break CI (tinyvec 1.13.0 broke every mull run at once, 2026-09).
+      # cargo binstall would be faster but its prebuilt feature set is
+      # unverified.
+      - name: Install sqlx-cli
+        run: cargo install sqlx-cli --version 0.9.0 --locked --no-default-features --features rustls,postgres,sqlx-toml
+
+      - name: Create database
+        run: sqlx database create
+
+      # sqlx migrate run handles the empty day-one app directory.
+      # Boot uses cja::db::connect_and_migrate. For app migrations or
+      # queries requiring framework tables use the merged cja migrate run
+      # override in docs/ci.md with a current consumer Cargo.lock.
+      - name: Run migrations
+        run: ${{ inputs.migrate-command }}
+
+      - name: Check sqlx prepare
+        run: cargo sqlx prepare --workspace --check -- --all-targets

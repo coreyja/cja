@@ -6,6 +6,16 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+#[path = "support/bins.rs"]
+mod bins;
+#[path = "support/shim.rs"]
+mod shim;
+#[path = "support/workflow.rs"]
+mod workflow;
+
+const NO_SHA_WARNING: &str = "no usable git SHA";
+use bins::cargo_metadata_bins;
+
 /// A known-pushed cja commit, used as the build-SHA override for rev pinning.
 const PUSHED_SHA: &str = "acc382c234cbb5e9f8125e065b8fb9f23c6ad6cd";
 
@@ -71,7 +81,11 @@ edition = "2021"
         .stdout(predicate::str::contains("Successfully initialized CJA"))
         .stdout(predicate::str::contains(
             "cargo run --bin test-project-cja\n",
-        ));
+        ))
+        // Fresh init wrote the caller: the manual-adoption branch must not
+        // print at the same time.
+        .stdout(predicate::str::contains("For manual CI adoption").not())
+        .stdout(predicate::str::contains("calls cja's reusable workflows"));
 
     // Verify directory structure
     temp.child("src/bin").assert(predicate::path::is_dir());
@@ -117,6 +131,43 @@ edition = "2021"
         build_line.contains(&format!(r#"rev = "{PUSHED_SHA}""#)),
         "cja-build is not pinned to the build SHA:\n{build_line}"
     );
+
+    // Deploy artifacts and a caller whose refs match the Cargo pins.
+    workflow::assert_wiring(
+        temp.path(),
+        "https://github.com/coreyja/cja",
+        "coreyja/cja",
+        "rev",
+        PUSHED_SHA,
+    );
+    for file in ARTIFACTS {
+        temp.child(file).assert(predicate::path::is_file());
+    }
+    let dockerfile = fs::read_to_string(temp.child("Dockerfile").path()).unwrap();
+    assert!(dockerfile.contains("cargo build --release --bin test-project-cja"));
+    assert!(dockerfile.contains("CMD [\"test-project-cja\"]"));
+    assert!(cargo_content.contains("[lints.clippy]"));
+    assert_eq!(cargo_content.matches("[lints").count(), 2);
+}
+
+/// Files `cja init` creates in a project that has none of them.
+const ARTIFACTS: [&str; 9] = [
+    "Dockerfile",
+    "fly.toml",
+    "deny.toml",
+    "rust-toolchain.toml",
+    "sqlx.toml",
+    ".mise.toml",
+    ".gitignore",
+    ".dockerignore",
+    ".github/workflows/ci.yml",
+];
+
+fn assert_no_artifacts(dir: &Path) {
+    for file in ARTIFACTS {
+        assert!(!dir.join(file).exists(), "{file} must not exist");
+    }
+    assert!(!dir.join(".github").exists());
 }
 
 #[test]
@@ -740,36 +791,6 @@ path = "src/bin/old-binary.rs"
         ));
 }
 
-fn cargo_metadata_bins(dir: &Path) -> Vec<(String, String)> {
-    let output = std::process::Command::new("cargo")
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .current_dir(dir)
-        .env("CARGO_TERM_COLOR", "never")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "cargo metadata failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let mut bins: Vec<_> = value["packages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|p| p["targets"].as_array().unwrap())
-        .filter(|t| t["kind"].as_array().unwrap().iter().any(|k| k == "bin"))
-        .map(|t| {
-            (
-                t["name"].as_str().unwrap().to_owned(),
-                t["src_path"].as_str().unwrap().to_owned(),
-            )
-        })
-        .collect();
-    bins.sort();
-    bins
-}
-
 fn assert_layout(dir: &Path, original: &str, generated: &str) {
     let bins = cargo_metadata_bins(dir);
     for (name, path) in [("test-project", original), ("test-project-cja", generated)] {
@@ -817,6 +838,7 @@ fn test_init_refuses_bin_name_owned_by_src_main_rs() {
             "Pass --bin-name with a different name",
         ));
     assert!(!dir.child("src/bin").exists());
+    assert_no_artifacts(dir.path());
 }
 
 fn check_declared(path: &str) {
@@ -872,5 +894,335 @@ fn test_init_refuses_directory_bin_collision() {
         for path in ["src/bin/test-project-cja.rs", "migrations", "build.rs"] {
             assert!(!dir.child(path).exists());
         }
+        assert_no_artifacts(dir.path());
     }
+}
+
+const REPO: &str = "https://github.com/coreyja/cja";
+const FIXTURE_SHA: &str = "acc382c234cbb5e9f8125e065b8fb9f23c6ad6cd";
+
+/// Package-only fixture (no dependency tables, so the cargo shim can append).
+fn plain_fixture() -> assert_fs::TempDir {
+    let dir = assert_fs::TempDir::new().unwrap();
+    dir.child("Cargo.toml")
+        .write_str("[package]\nname = \"test-project\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+        .unwrap();
+    dir.child("src/main.rs").write_str("fn main() {}").unwrap();
+    dir
+}
+
+struct ShimRun {
+    assert: assert_cmd::assert::Assert,
+    log: Vec<String>,
+}
+
+/// Run `cja init` with a cargo shim: no network, and the real `cargo add`
+/// arguments are captured. `build_sha` `Some(v)` sets the test-only override
+/// env var; `None` leaves the CLI's baked build SHA in place (the
+/// production-like pin path).
+#[cfg(unix)]
+fn shim_init(dir: &Path, build_sha: Option<&str>, args: &[&str]) -> ShimRun {
+    let (shim_bin, log) = shim::install_cargo_shim(dir);
+    let path = format!(
+        "{}:{}",
+        shim_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut cmd = Command::cargo_bin("cja").unwrap();
+    cmd.arg("init")
+        .args(args)
+        .env("PATH", path)
+        .env("CJA_SHIM_LOG", &log)
+        .env(
+            "CJA_REAL_CARGO",
+            std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()),
+        );
+    if let Some(sha) = build_sha {
+        cmd.env("CJA_CLI_BUILD_SHA_OVERRIDE", sha);
+    }
+    let assert = cmd
+        .current_dir(dir)
+        .timeout(INIT_TIMEOUT)
+        .assert()
+        .success();
+    let log = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    ShimRun { assert, log }
+}
+
+fn warnings(run: &ShimRun) -> usize {
+    String::from_utf8_lossy(&run.assert.get_output().stderr)
+        .matches(NO_SHA_WARNING)
+        .count()
+}
+
+/// The exact list on the `Also created: a, b, ...` stdout line — parsed, not
+/// substring-matched, so a wrongly-listed (or missing) artifact fails wherever
+/// it sits in the line.
+fn created_list(stdout: &str) -> Vec<String> {
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("Also created: "))
+        .expect("no 'Also created' line on stdout");
+    line.strip_prefix("Also created: ")
+        .unwrap()
+        .split(", ")
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Next-step prose that only belongs to the generated-caller case: when
+/// ci.yml was skipped or preserved, the caller claim AND every Fly setup
+/// line must be absent, while the manual adoption pointer is the only CI
+/// advice printed.
+fn assert_no_generated_ci_instructions(stdout: &str) {
+    for absent in [
+        "calls cja's reusable workflows",
+        "fly launch --no-deploy",
+        "flyctl secrets set",
+        "FLY_DEPLOY_ENABLED",
+        "COOKIE_KEY",
+    ] {
+        assert!(
+            !stdout.contains(absent),
+            "stdout must not mention {absent:?}"
+        );
+    }
+    assert!(
+        stdout.contains("For manual CI adoption see coreyja/cja docs/ci.md"),
+        "manual adoption pointer missing"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_init_workflow_refs_match_pins_without_network() {
+    // (a) override rev
+    let dir = plain_fixture();
+    let run = shim_init(dir.path(), Some(FIXTURE_SHA), &[]);
+    assert_eq!(warnings(&run), 0);
+    // build=1 and nodefault=1 for cja-build only: the log records the
+    // flags the CLI actually passed, so a dropped --no-default-features (or
+    // one invented for the plain cja dependency) is a test failure.
+    assert_eq!(
+        run.log,
+        vec![
+            format!("cja|{REPO}|rev|{FIXTURE_SHA}|0|0"),
+            format!("cja-build|{REPO}|rev|{FIXTURE_SHA}|1|1"),
+        ]
+    );
+    workflow::assert_wiring(dir.path(), REPO, "coreyja/cja", "rev", FIXTURE_SHA);
+    let manifest: toml::Table = fs::read_to_string(dir.child("Cargo.toml").path())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        manifest["build-dependencies"]["cja-build"]["default-features"].as_bool(),
+        Some(false),
+        "cja-build must be added with --no-default-features"
+    );
+    assert!(
+        manifest["dependencies"]["cja"]
+            .get("default-features")
+            .is_none(),
+        "the plain cja dependency must not carry default-features"
+    );
+    let ci = fs::read_to_string(dir.child(".github/workflows/ci.yml").path()).unwrap();
+    assert!(ci.contains("db-name: test-project_test"));
+
+    // (b) explicit branch with a slash beats the override
+    let dir = plain_fixture();
+    let run = shim_init(dir.path(), Some(FIXTURE_SHA), &["--branch", "feature/ci"]);
+    assert_eq!(warnings(&run), 0);
+    workflow::assert_wiring(dir.path(), REPO, "coreyja/cja", "branch", "feature/ci");
+
+    // (c) unusable SHA: warned once, main
+    let dir = plain_fixture();
+    let run = shim_init(dir.path(), Some("unknown"), &[]);
+    assert_eq!(warnings(&run), 1);
+    workflow::assert_wiring(dir.path(), REPO, "coreyja/cja", "branch", "main");
+
+    // fork with trailing .git
+    let dir = plain_fixture();
+    let fork = "https://github.com/someone/cja-fork.git";
+    shim_init(dir.path(), Some(FIXTURE_SHA), &["--github", fork]);
+    workflow::assert_wiring(dir.path(), fork, "someone/cja-fork", "rev", FIXTURE_SHA);
+
+    // (d) production-like, no override: the CLI's baked build SHA (a pushed
+    // commit in CI) pins both dependencies, and the caller's five refs must
+    // agree with whatever it is — checked via the unmodified manifest.
+    let dir = plain_fixture();
+    let run = shim_init(dir.path(), None, &[]);
+    workflow::assert_production_wiring(dir.path(), REPO, "coreyja/cja");
+    // Both dependency adds ran, with the same kind as the manifest records.
+    assert_eq!(run.log.len(), 2);
+    let manifest: toml::Table = fs::read_to_string(dir.child("Cargo.toml").path())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let kind = if manifest["dependencies"]["cja"].get("rev").is_some() {
+        "rev"
+    } else {
+        "branch"
+    };
+    for line in &run.log {
+        assert!(
+            line.contains(&format!("|{kind}|")),
+            "log {line} vs manifest {kind}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_init_unsupported_github_url_skips_ci() {
+    let dir = plain_fixture();
+    let run = shim_init(
+        dir.path(),
+        Some(FIXTURE_SHA),
+        &["--github", "git@github.com:coreyja/cja.git"],
+    );
+    assert!(!dir.child(".github/workflows/ci.yml").exists());
+    dir.child("Dockerfile").assert(predicate::path::is_file());
+    let out = run.assert.get_output();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("must be an https://github.com/ URL"));
+    // Only manual-adoption advice: no caller claim, no Fly setup lines.
+    assert_no_generated_ci_instructions(&String::from_utf8_lossy(&out.stdout));
+    // Everything except ci.yml was still created.
+    assert_eq!(
+        created_list(&String::from_utf8_lossy(&out.stdout)),
+        [
+            "rust-toolchain.toml",
+            "Dockerfile",
+            "fly.toml",
+            "deny.toml",
+            ".mise.toml",
+            ".gitignore",
+            ".dockerignore",
+        ]
+        .map(str::to_owned)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_init_targets_resolved_binary_in_artifacts() {
+    for (args, bin, derived) in [
+        (vec![], "test-project-cja", true),
+        (vec!["--bin-name", "web"], "web", false),
+    ] {
+        let dir = plain_fixture();
+        let run = shim_init(dir.path(), Some(FIXTURE_SHA), &args);
+        let original = fs::read(dir.child("src/main.rs").path()).unwrap();
+        assert_eq!(original, b"fn main() {}");
+        let stdout = String::from_utf8_lossy(&run.assert.get_output().stdout).into_owned();
+        assert_eq!(stdout.contains("creating the CJA binary as"), derived);
+        let docker = fs::read_to_string(dir.child("Dockerfile").path()).unwrap();
+        assert!(docker.contains(&format!("cargo build --release --bin {bin}\n")));
+        assert!(docker.contains(&format!(
+            "COPY --from=builder /app/target/release/{bin} /usr/local/bin/{bin}\n"
+        )));
+        assert!(docker.contains(&format!("RUN ! ldd /usr/local/bin/{bin} ")));
+        assert!(docker.contains(&format!("CMD [\"{bin}\"]")));
+        let manifest = fs::read_to_string(dir.child("Cargo.toml").path()).unwrap();
+        assert!(manifest.contains(&format!("name = \"{bin}\"")));
+        assert!(manifest.contains(&format!("path = \"src/bin/{bin}.rs\"")));
+        dir.child(format!("src/bin/{bin}.rs"))
+            .assert(predicate::path::is_file());
+        // fly app and DB names follow the package, not the binary.
+        let fly = fs::read_to_string(dir.child("fly.toml").path()).unwrap();
+        assert!(fly.contains("app = \"test-project\""));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_init_does_not_overwrite_existing_artifacts() {
+    // Fresh project first: the caller claim and opt-in instructions are
+    // printed, the manual-adoption advice is absent, and the created list is
+    // the full artifact set in creation order.
+    let fresh = plain_fixture();
+    let run = shim_init(fresh.path(), Some(FIXTURE_SHA), &[]);
+    let stdout = String::from_utf8_lossy(&run.assert.get_output().stdout).into_owned();
+    assert!(stdout.contains("calls cja's reusable workflows"));
+    assert!(stdout.contains("FLY_DEPLOY_ENABLED=true"));
+    assert!(!stdout.contains("For manual CI adoption"));
+    assert_eq!(
+        created_list(&stdout),
+        [
+            "rust-toolchain.toml",
+            "Dockerfile",
+            "fly.toml",
+            "deny.toml",
+            ".mise.toml",
+            ".gitignore",
+            ".dockerignore",
+            ".github/workflows/ci.yml",
+        ]
+        .map(str::to_owned)
+    );
+
+    let dir = plain_fixture();
+    dir.child("fly.toml").write_str("# sentinel fly\n").unwrap();
+    dir.child(".github/workflows/ci.yml")
+        .write_str("# sentinel ci\n")
+        .unwrap();
+    let run = shim_init(dir.path(), Some(FIXTURE_SHA), &[]);
+    assert_eq!(
+        fs::read_to_string(dir.child("fly.toml").path()).unwrap(),
+        "# sentinel fly\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.child(".github/workflows/ci.yml").path()).unwrap(),
+        "# sentinel ci\n"
+    );
+    dir.child("Dockerfile").assert(predicate::path::is_file());
+    let stdout = String::from_utf8_lossy(&run.assert.get_output().stdout).into_owned();
+    // The preserved files are exactly the two missing from the created list —
+    // compared as the parsed list, not as the first entry, so a preserved
+    // file re-listed anywhere in the line fails.
+    assert_eq!(
+        created_list(&stdout),
+        [
+            "rust-toolchain.toml",
+            "Dockerfile",
+            "deny.toml",
+            ".mise.toml",
+            ".gitignore",
+            ".dockerignore",
+        ]
+        .map(str::to_owned)
+    );
+    assert_no_generated_ci_instructions(&stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_init_generates_deploy_artifacts_once() {
+    let dir = plain_fixture();
+    shim_init(dir.path(), Some(FIXTURE_SHA), &[]);
+    for file in ARTIFACTS {
+        dir.child(file).assert(predicate::path::is_file());
+    }
+    let manifest = fs::read_to_string(dir.child("Cargo.toml").path()).unwrap();
+    assert_eq!(manifest.matches("[lints.clippy]").count(), 1);
+    assert_eq!(manifest.matches("[lints.rust]").count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_init_does_not_duplicate_lints() {
+    let dir = assert_fs::TempDir::new().unwrap();
+    dir.child("Cargo.toml")
+        .write_str("[package]\nname = \"test-project\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lints]\nworkspace = false\n")
+        .unwrap();
+    dir.child("src/main.rs").write_str("fn main() {}").unwrap();
+    let run = shim_init(dir.path(), Some(FIXTURE_SHA), &[]);
+    let manifest = fs::read_to_string(dir.child("Cargo.toml").path()).unwrap();
+    assert_eq!(manifest.matches("[lints").count(), 1);
+    assert!(!manifest.contains("[lints.clippy]"));
+    assert!(String::from_utf8_lossy(&run.assert.get_output().stdout).contains("Skipping [lints]"));
 }

@@ -3,6 +3,11 @@ use assert_fs::prelude::*;
 use predicates::prelude::*;
 use std::path::Path;
 
+#[path = "support/workflow.rs"]
+mod workflow;
+
+const NO_SHA_WARNING: &str = "no usable git SHA";
+
 /// The new scaffold contract: `migrations/` holds the app's own migrations
 /// only. cja's framework migrations run at boot via `cja::db::run_migrations`,
 /// so no cja `.sql` files are ever copied into a generated project. The
@@ -384,4 +389,195 @@ edition = "2021"
         .assert()
         .failure()
         .stderr(predicate::str::contains("Binary file"));
+}
+
+const FIXTURE_SHA: &str = "acc382c234cbb5e9f8125e065b8fb9f23c6ad6cd";
+const DEFAULT_REPO: &str = "https://github.com/coreyja/cja";
+
+fn new_project(
+    parent: &Path,
+    name: &str,
+    override_sha: &str,
+    args: &[&str],
+) -> assert_cmd::assert::Assert {
+    Command::cargo_bin("cja")
+        .unwrap()
+        .args(["new", name])
+        .args(args)
+        .env("CJA_CLI_BUILD_SHA_OVERRIDE", override_sha)
+        .current_dir(parent)
+        .assert()
+        .success()
+}
+
+fn warning_count(assert: &assert_cmd::assert::Assert) -> usize {
+    String::from_utf8_lossy(&assert.get_output().stderr)
+        .matches(NO_SHA_WARNING)
+        .count()
+}
+
+#[test]
+fn test_new_project_generates_deploy_artifacts() {
+    let temp = assert_fs::TempDir::new().unwrap();
+
+    // (a) default: both pins and all five refs are the full build revision.
+    let out = new_project(temp.path(), "deployable", FIXTURE_SHA, &[]);
+    assert_eq!(warning_count(&out), 0);
+    let project = temp.path().join("deployable");
+    workflow::assert_wiring(&project, DEFAULT_REPO, "coreyja/cja", "rev", FIXTURE_SHA);
+    for file in [
+        "Dockerfile",
+        "fly.toml",
+        "deny.toml",
+        "rust-toolchain.toml",
+        "sqlx.toml",
+        ".mise.toml",
+        ".gitignore",
+        ".dockerignore",
+        ".github/workflows/ci.yml",
+    ] {
+        assert!(project.join(file).is_file(), "{file} missing");
+    }
+    let read = |f: &str| std::fs::read_to_string(project.join(f)).unwrap();
+    assert!(read("Cargo.toml").contains("[lints.clippy]"));
+    let dockerfile = read("Dockerfile");
+    assert!(dockerfile.contains("cargo chef cook"));
+    assert!(dockerfile.contains("--bin deployable"));
+    let ci = read(".github/workflows/ci.yml");
+    assert!(ci.contains(&format!(
+        "coreyja/cja/.github/workflows/rust-test-pg.yml@{FIXTURE_SHA}"
+    )));
+    assert!(ci.contains("db-name: deployable_test"));
+    assert!(read("sqlx.toml").contains("'TIMESTAMPTZ[]'"));
+    assert!(read(".mise.toml").contains("deployable_dev"));
+    assert!(read(".dockerignore").lines().any(|l| l == ".git"));
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(stdout.contains("calls cja's reusable workflows"));
+    assert!(stdout.contains("FLY_DEPLOY_ENABLED=true"));
+    assert!(!stdout.contains("For manual CI adoption"));
+
+    // (b) explicit branch (with a slash) beats the override.
+    let out = new_project(
+        temp.path(),
+        "branched",
+        FIXTURE_SHA,
+        &["--branch", "feature/ci"],
+    );
+    assert_eq!(warning_count(&out), 0);
+    workflow::assert_wiring(
+        &temp.path().join("branched"),
+        DEFAULT_REPO,
+        "coreyja/cja",
+        "branch",
+        "feature/ci",
+    );
+
+    // (c) no usable SHA: main fallback, warned exactly once.
+    let out = new_project(temp.path(), "fallback", "unknown", &[]);
+    assert_eq!(warning_count(&out), 1);
+    workflow::assert_wiring(
+        &temp.path().join("fallback"),
+        DEFAULT_REPO,
+        "coreyja/cja",
+        "branch",
+        "main",
+    );
+
+    // (d) production-like, no override: whatever SHA the CLI binary baked in
+    // (a pushed commit in CI) pins both deps and all five refs consistently.
+    let plain = assert_cmd::Command::cargo_bin("cja")
+        .unwrap()
+        .args(["new", "production"])
+        .env_remove("CJA_CLI_BUILD_SHA_OVERRIDE")
+        .current_dir(temp.path())
+        .assert()
+        .success();
+    let plain_stdout = String::from_utf8_lossy(&plain.get_output().stdout).into_owned();
+    assert!(plain_stdout.contains("calls cja's reusable workflows"));
+    assert!(!plain_stdout.contains("For manual CI adoption"));
+    workflow::assert_production_wiring(
+        &temp.path().join("production"),
+        DEFAULT_REPO,
+        "coreyja/cja",
+    );
+
+    // Fork with a trailing .git: Cargo keeps it, the workflow slug drops it.
+    let fork = "https://github.com/someone/cja-fork.git";
+    new_project(temp.path(), "forked", FIXTURE_SHA, &["--github", fork]);
+    workflow::assert_wiring(
+        &temp.path().join("forked"),
+        fork,
+        "someone/cja-fork",
+        "rev",
+        FIXTURE_SHA,
+    );
+}
+
+#[test]
+fn test_new_project_minimal_scales_to_zero() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    let service = |name: &str| -> toml::Value {
+        let raw = std::fs::read_to_string(temp.path().join(name).join("fly.toml")).unwrap();
+        raw.parse::<toml::Table>().unwrap()["http_service"].clone()
+    };
+    new_project(
+        temp.path(),
+        "tiny",
+        FIXTURE_SHA,
+        &["--no-jobs", "--no-cron"],
+    );
+    let tiny = service("tiny");
+    assert_eq!(tiny["auto_stop_machines"].as_str(), Some("stop"));
+    assert_eq!(tiny["min_machines_running"].as_integer(), Some(0));
+
+    new_project(temp.path(), "full", FIXTURE_SHA, &[]);
+    let full = service("full");
+    assert_eq!(full["auto_stop_machines"].as_str(), Some("off"));
+    assert_eq!(full["min_machines_running"].as_integer(), Some(1));
+}
+
+#[test]
+fn test_new_project_unsupported_github_url_skips_ci() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    let out = new_project(
+        temp.path(),
+        "sshapp",
+        FIXTURE_SHA,
+        &["--github", "git@github.com:coreyja/cja.git"],
+    );
+    let project = temp.path().join("sshapp");
+    assert!(!project.join(".github/workflows/ci.yml").exists());
+    assert!(project.join("Dockerfile").is_file());
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    assert!(stderr.contains("must be an https://github.com/ URL"));
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(stdout.contains("For manual CI adoption see coreyja/cja docs/ci.md"));
+    // No caller claim and no Fly setup instructions either — only the
+    // manual-adoption pointer belongs on the skipped-caller path.
+    for absent in [
+        "calls cja's reusable workflows",
+        "fly launch --no-deploy",
+        "flyctl secrets set",
+        "FLY_DEPLOY_ENABLED",
+        "COOKIE_KEY",
+    ] {
+        assert!(
+            !stdout.contains(absent),
+            "stdout must not mention {absent:?}"
+        );
+    }
+}
+
+#[test]
+fn branch_text_is_never_a_template_placeholder() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    let branch = "feature/@DB@";
+    new_project(temp.path(), "app", FIXTURE_SHA, &["--branch", branch]);
+    workflow::assert_wiring(
+        &temp.path().join("app"),
+        DEFAULT_REPO,
+        "coreyja/cja",
+        "branch",
+        branch,
+    );
 }

@@ -231,12 +231,40 @@ jobs:
           grep -q 'test git_sha_build_info ... ok' "$RUNNER_TEMP/gitsha.log"
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/gitsha.log"
 
+  workflow-lint:
+    name: Workflow Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install actionlint
+        run: bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash) latest /usr/local/bin
+      - name: Run actionlint
+        run: actionlint -version && actionlint .github/workflows/rust-fmt.yml .github/workflows/rust-clippy.yml .github/workflows/rust-test-pg.yml .github/workflows/rust-sqlx-check.yml .github/workflows/fly-deploy.yml
+
   scaffold-check:
     name: Scaffold compiles
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: scaffold_check
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+          --tmpfs /var/lib/postgresql/data
+        ports:
+          - 5432:5432
     env:
       CARGO_INCREMENTAL: 0
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/scaffold_check
+      CJA_SCAFFOLD_DATABASE_URL: postgres://postgres:postgres@localhost:5432/scaffold_check
     steps:
       - uses: actions/checkout@v4
       - name: Resolve Rust toolchain
@@ -244,10 +272,25 @@ jobs:
           ver="$(grep -oP 'channel\s*=\s*"\K[^"]+' rust-toolchain.toml)"
           echo "Resolved toolchain: $ver"
           echo "RUSTUP_TOOLCHAIN=$ver" >> "$GITHUB_ENV"
+      # The exported RUSTUP_TOOLCHAIN overrides rust-toolchain.toml, so the
+      # toml's components are never read: request them explicitly.
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          components: clippy, rustfmt
+      - name: Install sqlx-cli
+        run: cargo install sqlx-cli --version 0.9.0 --locked --no-default-features --features rustls,postgres,sqlx-toml
+      - name: Install cargo-binstall
+        run: curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+      - name: Install cargo-deny
+        run: cargo binstall --no-confirm cargo-deny@0.22.3
+      - name: Install actionlint
+        run: bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash) latest /usr/local/bin
+      - name: Check actionlint version
+        run: actionlint -version
+      - name: Run scaffold tests
+        run: cargo test -p cja-cli --test scaffold
       - name: Compile freshly generated projects
         shell: bash
         run: |
@@ -255,6 +298,13 @@ jobs:
           cargo test -p cja-cli --test scaffold -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/scaffold.log"
           grep -q 'test generated_projects_compile ... ok' "$RUNNER_TEMP/scaffold.log"
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/scaffold.log"
+      - name: Lint the generated workflow
+        run: |
+          set -euo pipefail
+          manifest="$PWD/Cargo.toml"
+          tmp="$(mktemp -d)"
+          (cd "$tmp" && cargo run --quiet --manifest-path "$manifest" -p cja-cli -- new myapp && git init -q myapp)
+          actionlint "$tmp/myapp/.github/workflows/ci.yml"
 
   deploy:
     # Serialize production deploys. Two merges close together each build their
