@@ -463,6 +463,7 @@ fn retry_after(headers: &reqwest_012::header::HeaderMap) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "cron")]
     use crate::{app_state::HttpMonitor, server::cookies::CookieKey};
 
     #[derive(Clone)]
@@ -499,6 +500,7 @@ mod tests {
             .count()
     }
 
+    #[cfg(feature = "cron")]
     #[derive(Clone)]
     struct State {
         db: sqlx::PgPool,
@@ -507,6 +509,7 @@ mod tests {
         monitor: Option<HttpMonitor>,
         base_url: Option<&'static str>,
     }
+    #[cfg(feature = "cron")]
     impl AppState for State {
         fn version(&self) -> &'static str {
             "1.0.0"
@@ -528,6 +531,7 @@ mod tests {
             ]
         }
     }
+    #[cfg(feature = "cron")]
     fn state() -> State {
         State {
             db: sqlx::postgres::PgPoolOptions::new()
@@ -539,8 +543,10 @@ mod tests {
             base_url: Some("https://demo.example.com"),
         }
     }
+    #[cfg(feature = "cron")]
     #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
     struct Work;
+    #[cfg(feature = "cron")]
     #[async_trait::async_trait]
     impl crate::jobs::Job<State> for Work {
         const NAME: &'static str = "work";
@@ -548,7 +554,9 @@ mod tests {
             Ok(())
         }
     }
+    #[cfg(feature = "cron")]
     crate::impl_job_registry!(State, Work);
+    #[cfg(feature = "cron")]
     mod invalid_jobs {
         use super::*;
         #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -636,6 +644,7 @@ mod tests {
         headers.insert("retry-after", "bogus".parse().unwrap());
         assert_eq!(retry_after(&headers), None);
     }
+    #[cfg(feature = "cron")]
     #[allow(clippy::too_many_lines)] // Boundary table exercises one public snapshot entry point.
     #[tokio::test]
     async fn snapshot_validates_declaration_boundaries() {
@@ -816,6 +825,7 @@ mod tests {
             .is_err()
         );
     }
+    #[cfg(feature = "cron")]
     #[tokio::test]
     async fn exact_fixture_shape_and_validation() {
         let state = state();
@@ -923,6 +933,7 @@ mod tests {
     /// not an absolute URL onto `base_url` (blink main d3b03b4 src/manifest.rs),
     /// so a same-origin relative target without a leading `/` is a valid
     /// declaration and must not fail boot locally.
+    #[cfg(feature = "cron")]
     #[tokio::test]
     async fn same_origin_relative_target_without_leading_slash_is_accepted() {
         let registry = crate::cron::CronRegistry::new();
@@ -939,6 +950,7 @@ mod tests {
         assert_eq!(event["properties"]["monitors"][0]["target"], "health");
     }
 
+    #[cfg(feature = "cron")]
     #[tokio::test]
     async fn child_boot_marker() {
         if std::env::var_os("CJA_MANIFEST_CHILD").is_none() {
@@ -952,6 +964,7 @@ mod tests {
         println!("BOOT_READY");
     }
 
+    #[cfg(feature = "cron")]
     #[tokio::test]
     async fn child_emit_and_linger() {
         if std::env::var_os("CJA_MANIFEST_EMIT_CHILD").is_none() {
@@ -980,6 +993,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
 
+    #[cfg(feature = "cron")]
     #[allow(clippy::too_many_lines)] // The child-process cases share one real capture harness.
     #[test]
     fn emitter_reads_capture_credentials_independently_of_otlp() {
@@ -1118,6 +1132,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cron")]
     #[tokio::test]
     async fn retry_reuses_identical_capture_bytes_and_uuid() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1341,6 +1356,7 @@ mod tests {
         server.abort();
     }
 
+    #[cfg(feature = "cron")]
     #[test]
     fn unreachable_capture_does_not_delay_boot_over_one_second() {
         use std::{
