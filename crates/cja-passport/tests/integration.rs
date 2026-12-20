@@ -961,3 +961,43 @@ async fn allowlist_is_rechecked_on_authenticated_request() {
     assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
     fixture.close().await;
 }
+
+#[tokio::test]
+async fn cookieless_cross_site_post_logout_returns_401_without_setting_cookie() {
+    use tower::ServiceExt as _;
+    let fixture = Fixture::new().await;
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
+        .fetch_one(&fixture.state.pool)
+        .await
+        .unwrap();
+    let response = fixture
+        .router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/auth/logout")
+                .header("sec-fetch-site", "cross-site")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        !response
+            .headers()
+            .contains_key(axum::http::header::SET_COOKIE),
+        "no session Set-Cookie may be emitted on a cookieless cross-site logout: {:?}",
+        response.headers()
+    );
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
+        .fetch_one(&fixture.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        before, after,
+        "no sessions row may be created by a cookieless logout"
+    );
+    fixture.close().await;
+}
