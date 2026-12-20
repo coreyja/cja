@@ -7,6 +7,9 @@ use std::time::Duration;
 
 /// How long a full `cja init` may take: the cja `cargo add` clones the git
 /// repository (there is no usable crates.io release).
+/// A known-pushed cja commit, used as the build-SHA override for rev pinning.
+const PUSHED_SHA: &str = "acc382c234cbb5e9f8125e065b8fb9f23c6ad6cd";
+
 const INIT_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// The new scaffold contract: `migrations/` holds the app's own migrations
@@ -53,6 +56,7 @@ edition = "2021"
     // Run init command
     let mut cmd = Command::cargo_bin("cja").unwrap();
     cmd.arg("init")
+        .env("CJA_CLI_BUILD_SHA_OVERRIDE", PUSHED_SHA)
         .current_dir(&temp)
         .timeout(INIT_TIMEOUT)
         .assert()
@@ -77,9 +81,9 @@ edition = "2021"
     assert!(cargo_content.contains("name = \"test-project\""));
     assert!(cargo_content.contains("path = \"src/bin/test-project.rs\""));
 
-    // The default cja dependency is a git one on the canonical repo's main
-    // branch — exactly the line `cargo add cja --git ... --branch main`
-    // writes (there is no usable crates.io release). The version cargo add
+    // The default cja dependency is a git one on the canonical repo, pinned
+    // to the CLI's build SHA (overridden above to a known-pushed commit) —
+    // exactly the line `cargo add cja --git ... --rev <sha>` writes (there is no usable crates.io release). The version cargo add
     // appends comes from the remote manifest over the network, so don't pin
     // it here — the first release-please bump would turn that red.
     let cja_line = cargo_content
@@ -91,9 +95,87 @@ edition = "2021"
         "cja dependency is not a git dep on the canonical repo:\n{cja_line}"
     );
     assert!(
-        cja_line.contains(r#"branch = "main""#),
-        "cja dependency is not on branch main:\n{cja_line}"
+        cja_line.contains(&format!(r#"rev = "{PUSHED_SHA}""#)),
+        "cja dependency is not pinned to the build SHA:\n{cja_line}"
     );
+    assert!(!cja_line.contains("branch ="), "{cja_line}");
+    let build_line = cargo_content
+        .lines()
+        .find(|line| line.starts_with("cja-build = "))
+        .expect("cja-build dependency line missing");
+    assert!(
+        build_line.contains(&format!(r#"rev = "{PUSHED_SHA}""#)),
+        "cja-build is not pinned to the build SHA:\n{build_line}"
+    );
+}
+
+#[test]
+fn test_init_with_explicit_branch_main() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    temp.child("Cargo.toml")
+        .write_str(
+            r#"[package]
+name = "test-project"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+"#,
+        )
+        .unwrap();
+    temp.child("src").create_dir_all().unwrap();
+    temp.child("src/main.rs").write_str("fn main() {}").unwrap();
+
+    let mut cmd = Command::cargo_bin("cja").unwrap();
+    cmd.args(["init", "--branch", "main"])
+        .env("CJA_CLI_BUILD_SHA_OVERRIDE", PUSHED_SHA)
+        .current_dir(&temp)
+        .timeout(INIT_TIMEOUT)
+        .assert()
+        .success();
+
+    let cargo_content = fs::read_to_string(temp.child("Cargo.toml").path()).unwrap();
+    for prefix in ["cja = ", "cja-build = "] {
+        let line = cargo_content
+            .lines()
+            .find(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| panic!("{prefix} line missing"));
+        assert!(line.contains(r#"branch = "main""#), "{line}");
+        assert!(!line.contains("rev ="), "{line}");
+    }
+}
+
+#[test]
+fn test_init_unfetchable_rev_fails_with_hint() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    temp.child("Cargo.toml")
+        .write_str(
+            r#"[package]
+name = "test-project"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+"#,
+        )
+        .unwrap();
+    temp.child("src").create_dir_all().unwrap();
+    temp.child("src/main.rs").write_str("fn main() {}").unwrap();
+
+    let mut cmd = Command::cargo_bin("cja").unwrap();
+    cmd.arg("init")
+        .env(
+            "CJA_CLI_BUILD_SHA_OVERRIDE",
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        )
+        .current_dir(&temp)
+        .timeout(INIT_TIMEOUT)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "cargo add failed for rev deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        ))
+        .stderr(predicate::str::contains("--branch"));
 }
 
 #[test]
@@ -116,7 +198,7 @@ edition = "2021"
         .unwrap();
 
     let mut cmd = Command::cargo_bin("cja").unwrap();
-    cmd.args(["init", "--bin-name", "web-server"])
+    cmd.args(["init", "--branch", "main", "--bin-name", "web-server"])
         .current_dir(&temp)
         .timeout(INIT_TIMEOUT)
         .assert()
@@ -154,7 +236,7 @@ edition = "2021"
     temp.child("src/main.rs").write_str("fn main() {}").unwrap();
 
     let mut cmd = Command::cargo_bin("cja").unwrap();
-    cmd.args(["init", "--no-jobs"])
+    cmd.args(["init", "--branch", "main", "--no-jobs"])
         .current_dir(&temp)
         .timeout(INIT_TIMEOUT)
         .assert()
@@ -188,7 +270,7 @@ edition = "2021"
     temp.child("src/main.rs").write_str("fn main() {}").unwrap();
 
     let mut cmd = Command::cargo_bin("cja").unwrap();
-    cmd.args(["init", "--no-cron"])
+    cmd.args(["init", "--branch", "main", "--no-cron"])
         .current_dir(&temp)
         .timeout(INIT_TIMEOUT)
         .assert()
@@ -222,7 +304,7 @@ edition = "2021"
     temp.child("src/main.rs").write_str("fn main() {}").unwrap();
 
     let mut cmd = Command::cargo_bin("cja").unwrap();
-    cmd.args(["init", "--no-sessions"])
+    cmd.args(["init", "--branch", "main", "--no-sessions"])
         .current_dir(&temp)
         .timeout(INIT_TIMEOUT)
         .assert()
@@ -256,12 +338,19 @@ edition = "2021"
     temp.child("src/main.rs").write_str("fn main() {}").unwrap();
 
     let mut cmd = Command::cargo_bin("cja").unwrap();
-    cmd.args(["init", "--no-jobs", "--no-cron", "--no-sessions"])
-        .current_dir(&temp)
-        .timeout(INIT_TIMEOUT)
-        .assert()
-        .success()
-        .stderr(predicate::str::contains("--no-jobs implies --no-cron"));
+    cmd.args([
+        "init",
+        "--branch",
+        "main",
+        "--no-jobs",
+        "--no-cron",
+        "--no-sessions",
+    ])
+    .current_dir(&temp)
+    .timeout(INIT_TIMEOUT)
+    .assert()
+    .success()
+    .stderr(predicate::str::contains("--no-jobs implies --no-cron"));
 
     // Verify migrations dir holds only .gitkeep
     let migrations_dir = temp.child("migrations");
@@ -290,7 +379,7 @@ edition = "2021"
         .unwrap();
 
     let mut cmd = Command::cargo_bin("cja").unwrap();
-    cmd.arg("init")
+    cmd.args(["init", "--branch", "main"])
         .current_dir(&temp)
         .assert()
         .failure()
@@ -321,7 +410,7 @@ edition = "2021"
         .assert(predicate::path::exists().not());
 
     let mut cmd = Command::cargo_bin("cja").unwrap();
-    cmd.arg("init")
+    cmd.args(["init", "--branch", "main"])
         .current_dir(&temp)
         .timeout(INIT_TIMEOUT)
         .assert()
@@ -359,7 +448,7 @@ edition = "2021"
         .unwrap();
 
     let mut cmd = Command::cargo_bin("cja").unwrap();
-    cmd.arg("init")
+    cmd.args(["init", "--branch", "main"])
         .current_dir(&temp)
         .timeout(INIT_TIMEOUT)
         .assert()
@@ -401,7 +490,7 @@ edition = "2021"
         .unwrap();
 
     let mut cmd = Command::cargo_bin("cja").unwrap();
-    cmd.arg("init")
+    cmd.args(["init", "--branch", "main"])
         .current_dir(temp.child("my-app").path())
         .timeout(INIT_TIMEOUT)
         .assert()
@@ -428,7 +517,7 @@ serde = "1.0"
         .unwrap();
 
     let mut cmd = Command::cargo_bin("cja").unwrap();
-    cmd.arg("init")
+    cmd.args(["init", "--branch", "main"])
         .current_dir(&temp)
         .assert()
         .failure()
@@ -459,7 +548,7 @@ edition = "2021"
         .assert(predicate::path::exists().not());
 
     let mut cmd = Command::cargo_bin("cja").unwrap();
-    cmd.arg("init")
+    cmd.args(["init", "--branch", "main"])
         .current_dir(&temp)
         .timeout(INIT_TIMEOUT)
         .assert()
@@ -493,7 +582,7 @@ edition = "2021"
         .unwrap();
 
     let mut cmd = Command::cargo_bin("cja").unwrap();
-    cmd.arg("init")
+    cmd.args(["init", "--branch", "main"])
         .current_dir(&temp)
         .timeout(INIT_TIMEOUT)
         .assert()
@@ -546,7 +635,7 @@ edition = "2021"
         }
 
         let mut cmd = Command::cargo_bin("cja").unwrap();
-        cmd.arg("init")
+        cmd.args(["init", "--branch", "main"])
             .current_dir(&temp)
             .timeout(INIT_TIMEOUT)
             .assert()
@@ -583,7 +672,7 @@ test-case = "3.0"
     temp.child("src/main.rs").write_str("fn main() {}").unwrap();
 
     let mut cmd = Command::cargo_bin("cja").unwrap();
-    cmd.arg("init")
+    cmd.args(["init", "--branch", "main"])
         .current_dir(&temp)
         .timeout(INIT_TIMEOUT)
         .assert()
@@ -626,7 +715,7 @@ path = "src/bin/old-binary.rs"
     temp.child("src/main.rs").write_str("fn main() {}").unwrap();
 
     let mut cmd = Command::cargo_bin("cja").unwrap();
-    cmd.arg("init")
+    cmd.args(["init", "--branch", "main"])
         .current_dir(&temp)
         .assert()
         .failure()
