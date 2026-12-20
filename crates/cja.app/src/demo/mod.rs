@@ -42,7 +42,10 @@ impl Demo {
             &read("PORT", "3000")?,
         )
     }
-    fn new(local: bool, port: &str) -> cja::Result<Self> {
+    pub(crate) fn origin(&self) -> &str {
+        &self.origin
+    }
+    pub(crate) fn new(local: bool, port: &str) -> cja::Result<Self> {
         let port = port.parse::<std::num::NonZeroU16>()?;
         let (rp, origin) = if local {
             (

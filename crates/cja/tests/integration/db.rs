@@ -13,7 +13,7 @@ use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row as _};
 
-const CJA_VERSION_COUNT: i64 = 9;
+const CJA_VERSION_COUNT: i64 = 10;
 
 fn app_fixture() -> Migrator {
     sqlx::migrate!("./tests/fixtures/app_migrations")
@@ -356,7 +356,10 @@ async fn migrate_all_rejects_applied_checksum_drift_before_applying_pending_migr
         .await
         .unwrap();
     migrate_all(&pool, &app()).await.unwrap();
-    assert_eq!(versions(&pool).await.len(), 10);
+    assert_eq!(
+        versions(&pool).await.len(),
+        usize::try_from(CJA_VERSION_COUNT + 1).unwrap()
+    );
     assert!(table_exists(&pool, "dead_letter_jobs").await);
     // The hand-inserted ledger row marks the app migration as applied, so its
     // DDL is (correctly) never run.
@@ -515,4 +518,192 @@ async fn merge_migrators_uses_the_supplied_cja_set() {
     let merged = merge_migrators(&only_one, &app_fixture()).unwrap();
     let got: Vec<i64> = merged.iter().map(|m| m.version).collect();
     assert_eq!(got, vec![20_269_999_000_000, 20_271_108_000_001]);
+}
+
+async fn old_sessions(pool: &PgPool) {
+    Migrator::with_migrations(
+        sqlx::migrate!("./migrations")
+            .iter()
+            .filter(|m| m.version < 20_261_219_120_000)
+            .cloned()
+            .collect(),
+    )
+    .run(pool)
+    .await
+    .unwrap();
+}
+async fn session_rows(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar("SELECT row_to_json(s)::text FROM sessions s ORDER BY session_id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+async fn constraints(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar("SELECT conname || pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='sessions'::regclass AND convalidated ORDER BY conname").fetch_all(pool).await.unwrap()
+}
+async fn session_ledger(pool: &PgPool) -> Vec<(i64, Vec<u8>)> {
+    sqlx::query_as("SELECT version,checksum FROM _sqlx_migrations ORDER BY version")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+async fn repeat_sessions(pool: &PgPool) {
+    let before = session_rows(pool).await;
+    let checks = constraints(pool).await;
+    let ledger = session_ledger(pool).await;
+    assert_eq!(ledger.len(), 10);
+    assert_eq!(ledger.last().unwrap().0, 20_261_219_120_000);
+    assert_eq!(
+        checks
+            .iter()
+            .filter(|s| s.starts_with("sessions_user_id_not_nil"))
+            .count(),
+        1
+    );
+    cja::db::run_migrations(pool).await.unwrap();
+    assert_eq!(before, session_rows(pool).await);
+    assert_eq!(checks, constraints(pool).await);
+    assert_eq!(ledger, session_ledger(pool).await);
+    cja::db::check_schema(pool).await.unwrap();
+}
+#[tokio::test]
+async fn session_columns_fresh_and_repeat() {
+    let (p, _guard) = test_db().await;
+    cja::db::run_migrations(&p).await.unwrap();
+    let columns: Vec<(String,String)> = sqlx::query_as("SELECT column_name::text,data_type::text FROM information_schema.columns WHERE table_name='sessions' AND column_name IN ('user_id','flash_type','flash_message') AND is_nullable='YES' ORDER BY column_name").fetch_all(&p).await.unwrap();
+    assert_eq!(
+        columns,
+        [
+            ("flash_message".into(), "text".into()),
+            ("flash_type".into(), "text".into()),
+            ("user_id".into(), "uuid".into())
+        ]
+    );
+    assert!(sqlx::query_scalar::<_,bool>("INSERT INTO sessions DEFAULT VALUES RETURNING user_id IS NULL AND flash_type IS NULL AND flash_message IS NULL").fetch_one(&p).await.unwrap());
+    sqlx::query("INSERT INTO sessions(user_id) VALUES(gen_random_uuid())")
+        .execute(&p)
+        .await
+        .unwrap();
+    repeat_sessions(&p).await;
+    for q in [
+        "INSERT INTO sessions(user_id) VALUES($1)",
+        "UPDATE sessions SET user_id=$1",
+    ] {
+        let err = sqlx::query(q)
+            .bind(uuid::Uuid::nil())
+            .execute(&p)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.as_database_error().unwrap().constraint(),
+            Some("sessions_user_id_not_nil")
+        );
+    }
+}
+#[tokio::test]
+async fn session_columns_preserve_existing_data() {
+    let (p, _guard) = test_db().await;
+    old_sessions(&p).await;
+    sqlx::raw_sql("CREATE TABLE people(id uuid PRIMARY KEY); INSERT INTO people VALUES(gen_random_uuid());
+ ALTER TABLE sessions ADD user_id uuid DEFAULT NULL REFERENCES people, ADD flash_message text, ADD flash_type text CHECK(flash_type='info');
+ INSERT INTO sessions(user_id,flash_message,flash_type) SELECT id,'hello','info' FROM people; INSERT INTO sessions DEFAULT VALUES;").execute(&p).await.unwrap();
+    let rows = session_rows(&p).await;
+    let checks = constraints(&p).await;
+    let ledger = session_ledger(&p).await;
+    cja::db::run_migrations(&p).await.unwrap();
+    assert_eq!(rows, session_rows(&p).await);
+    assert!(session_ledger(&p).await.starts_with(&ledger));
+    let after = constraints(&p).await;
+    assert!(checks.iter().all(|c| after.contains(c)));
+    repeat_sessions(&p).await;
+    for (q, code) in [
+        ("UPDATE sessions SET user_id=gen_random_uuid()", "23503"),
+        ("UPDATE sessions SET flash_type='invalid'", "23514"),
+    ] {
+        assert_eq!(
+            sqlx::query(q)
+                .execute(&p)
+                .await
+                .unwrap_err()
+                .as_database_error()
+                .unwrap()
+                .code()
+                .as_deref(),
+            Some(code)
+        );
+    }
+}
+#[tokio::test]
+async fn session_columns_reject_incompatible_schema_atomically() {
+    for (definition, name, repair) in [
+        ("user_id text", "user_id", "DROP user_id"),
+        (
+            "flash_message varchar",
+            "flash_message",
+            "DROP flash_message",
+        ),
+        ("flash_type varchar", "flash_type", "DROP flash_type"),
+        (
+            "flash_type text NOT NULL DEFAULT 'x'",
+            "flash_type",
+            "DROP flash_type",
+        ),
+        (
+            "user_id uuid DEFAULT gen_random_uuid()",
+            "user_id",
+            "DROP user_id",
+        ),
+        (
+            "flash_message text GENERATED ALWAYS AS ('x'::text) STORED",
+            "flash_message",
+            "DROP flash_message",
+        ),
+        (
+            "CONSTRAINT sessions_user_id_not_nil CHECK(true)",
+            "sessions_user_id_not_nil",
+            "DROP CONSTRAINT sessions_user_id_not_nil",
+        ),
+        (
+            "user_id uuid DEFAULT '00000000-0000-0000-0000-000000000000'",
+            "sessions_user_id_not_nil",
+            "DROP user_id",
+        ),
+    ] {
+        let (p, _guard) = test_db().await;
+        old_sessions(&p).await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE sessions ADD {definition}"
+        )))
+        .execute(&p)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO sessions DEFAULT VALUES")
+            .execute(&p)
+            .await
+            .unwrap();
+        if definition.contains("00000000") {
+            sqlx::query("ALTER TABLE sessions ALTER user_id DROP DEFAULT")
+                .execute(&p)
+                .await
+                .unwrap();
+        }
+        let rows = session_rows(&p).await;
+        let checks = constraints(&p).await;
+        let ledger = session_ledger(&p).await;
+        // SQLx retains its session advisory lock on failure. Retry like a new process.
+        let attempt = second_pool(&p).await;
+        let err = cja::db::run_migrations(&attempt).await.unwrap_err();
+        attempt.close().await;
+        assert!(format!("{err:?}").contains(name), "{err:?}");
+        assert_eq!(rows, session_rows(&p).await);
+        assert_eq!(checks, constraints(&p).await);
+        assert_eq!(ledger, session_ledger(&p).await);
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE sessions {repair}"
+        )))
+        .execute(&p)
+        .await
+        .unwrap();
+        cja::db::run_migrations(&p).await.unwrap();
+    }
 }
