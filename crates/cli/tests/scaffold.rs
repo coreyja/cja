@@ -502,9 +502,15 @@ fn authority_host(member: &str) -> Result<String, String> {
 }
 
 fn is_local_pg_host(host: &str) -> bool {
-    // 127.0.0.0/8 is loopback in its entirety; a leading `/` is a Unix
-    // socket path (SQLx's `host=/var/run/postgresql` / `%2Fvar%2F...` forms).
-    host == "localhost" || host == "::1" || host.starts_with("127.") || host.starts_with('/')
+    // Loopback is decided by IP parse, never by text prefix (DNS names such
+    // as `127.0.0.1.nip.io` start with "127." but resolve remotely). A
+    // leading `/` is a Unix socket path (SQLx's `host=/var/run/postgresql`
+    // / `%2Fvar%2F...` forms).
+    host == "localhost"
+        || host.starts_with('/')
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Validate `CJA_SCAFFOLD_DATABASE_URL` by parsing it: every effective host
@@ -1141,6 +1147,8 @@ fn scaffold_database_guard_matrix() {
         "postgres://postgres:postgres@localhost:5432/scaffold_check",
         "postgres://127.0.0.1:5432/cja_scaffold_scratch",
         "postgresql://localhost/scaffold_check",
+        "postgres://[::1]:5432/scaffold_check",
+        "postgres://127.0.0.2/scaffold_check",
         // Unix socket via query parameter (the documented local form)
         "postgres:///cja_scaffold_scratch?host=/var/run/postgresql",
         // Unix socket percent-encoded in the authority, with a user
@@ -1152,6 +1160,9 @@ fn scaffold_database_guard_matrix() {
     for bad in [
         // localhost in the *username* (the pinned round-1 defect)
         "postgres://localhost@db.example.invalid/scaffold_check",
+        // DNS names that merely start with "127." are not loopback
+        "postgres://127.db.example.invalid/scaffold_check",
+        "postgres://127.0.0.1.nip.io/scaffold_check",
         // plain remote host, with and without a port
         "postgres://user@db.example.invalid:5432/scaffold_check",
         "postgres://db.example.invalid/scaffold_check",
