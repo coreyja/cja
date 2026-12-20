@@ -221,7 +221,7 @@ fn build_cli() -> Command {
                 .arg(
                     Arg::new("bin-name")
                         .long("bin-name")
-                        .help("Name of the binary to create (defaults to project name)")
+                        .help("Name of the binary to create (defaults to the project name, or <name>-cja when the project already builds the package binary)")
                         .value_name("NAME"),
                 )
                 .arg(
@@ -610,7 +610,8 @@ fn create_project(
         .context("Failed to write Cargo.toml")?;
 
     // Create main.rs
-    let main_rs_content = generate_main_rs(no_cron, no_jobs, no_sessions);
+    let main_rs_content =
+        generate_main_rs(no_cron, no_jobs, no_sessions, BuildScriptMode::Generated);
     fs::write(project_path.join("src").join("main.rs"), main_rs_content)
         .context("Failed to write main.rs")?;
 
@@ -646,7 +647,7 @@ fn create_project(
 ///
 /// # Arguments
 ///
-/// * `bin_name` - Optional binary name (defaults to project name from Cargo.toml)
+/// * `bin_name` - Optional binary name (defaults to the package name, or `<package>-cja` when `src/main.rs` or an existing `[[bin]]` owns that name)
 /// * `no_cron` - If true, excludes cron scheduling functionality
 /// * `no_jobs` - If true, excludes background job processing functionality (implies `no_cron`)
 /// * `no_sessions` - If true, excludes session management functionality
@@ -664,6 +665,7 @@ fn create_project(
 /// - Not in a Cargo project directory
 /// - Unable to read or parse Cargo.toml
 /// - Unable to create necessary directories or files
+/// - The requested or derived binary name is already taken
 fn init_project(
     bin_name: Option<&String>,
     no_cron: bool,
@@ -692,30 +694,51 @@ fn init_project(
         .and_then(|n| n.as_str())
         .ok_or_else(|| anyhow::anyhow!("Could not find package name in Cargo.toml"))?;
 
-    let bin_name = bin_name.map_or(package_name, std::string::String::as_str);
-
-    // Check if a binary with this name already exists in Cargo.toml
-    if let Some(bins) = toml_value.get("bin").and_then(|b| b.as_array()) {
-        for bin in bins {
-            if let Some(name) = bin.get("name").and_then(|n| n.as_str())
-                && name == bin_name
-            {
-                anyhow::bail!("A binary named '{bin_name}' already exists in Cargo.toml");
-            }
-        }
+    let provided_bin_name = bin_name;
+    let mut bin_name = provided_bin_name
+        .cloned()
+        .unwrap_or_else(|| package_name.to_owned());
+    // A same-name explicit target silently replaces Cargo's inferred main.
+    let has_main = Path::new("src/main.rs").try_exists()?;
+    let declares_bin = |name: &str| {
+        toml_value
+            .get("bin")
+            .and_then(|b| b.as_array())
+            .is_some_and(|bins| {
+                bins.iter()
+                    .any(|bin| bin.get("name").and_then(|n| n.as_str()) == Some(name))
+            })
+    };
+    if provided_bin_name.is_none() && (has_main || declares_bin(package_name)) {
+        bin_name = format!("{package_name}-cja");
+        println!(
+            "Note: this project already builds a binary named '{package_name}' (from src/main.rs or an existing [[bin]] entry); creating the CJA binary as '{bin_name}' (pass --bin-name to choose another name)."
+        );
     }
 
-    // Create src/bin directory if it doesn't exist
+    if declares_bin(&bin_name) {
+        anyhow::bail!("A binary named '{bin_name}' already exists in Cargo.toml");
+    }
+
+    if provided_bin_name.is_some() && bin_name == package_name && has_main {
+        anyhow::bail!(
+            "cannot create a binary named '{bin_name}': src/main.rs already builds the package's '{package_name}' binary, and an explicit [[bin]] with that name would replace it — your binary would stop being built. Pass --bin-name with a different name"
+        );
+    }
+
     let bin_dir = Path::new("src").join("bin");
-    if !bin_dir.exists() {
-        fs::create_dir_all(&bin_dir).context("Failed to create src/bin directory")?;
+    let entry = bin_dir.join(&bin_name).join("main.rs");
+    if entry.try_exists()? {
+        anyhow::bail!(
+            "Binary target '{bin_name}' already exists at '{}'. Pass --bin-name with a different name",
+            entry.display()
+        );
     }
-
-    // Check if the binary file already exists
     let bin_file_path = bin_dir.join(format!("{bin_name}.rs"));
-    if bin_file_path.exists() {
+    if bin_file_path.try_exists()? {
         anyhow::bail!("Binary file '{}' already exists", bin_file_path.display());
     }
+    fs::create_dir_all(&bin_dir).context("Failed to create src/bin directory")?;
 
     // Create migrations directory if it doesn't exist
     let migrations_dir = Path::new("migrations");
@@ -746,15 +769,20 @@ fn init_project(
     add_dependencies(github_repo, &pin)?;
 
     // Update Cargo.toml with [[bin]] section
-    update_cargo_toml_bin(bin_name)?;
+    update_cargo_toml_bin(&bin_name)?;
 
     // Create the binary file
-    let main_content = generate_main_rs(no_cron, no_jobs, no_sessions);
+    let build_rs_path = Path::new("build.rs");
+    let mode = if build_rs_path.try_exists()? {
+        BuildScriptMode::Kept
+    } else {
+        BuildScriptMode::Generated
+    };
+    let main_content = generate_main_rs(no_cron, no_jobs, no_sessions, mode);
     fs::write(&bin_file_path, main_content)
         .with_context(|| format!("Failed to write {}", bin_file_path.display()))?;
 
     // Create build.rs if it doesn't exist
-    let build_rs_path = Path::new("build.rs");
     if !build_rs_path.exists() {
         let build_rs_content = generate_build_rs();
         fs::write(build_rs_path, build_rs_content).context("Failed to write build.rs")?;
@@ -1117,13 +1145,13 @@ fn generate_build_rs() -> String {
 ///
 /// ```rust
 /// // Generate full-featured application
-/// let full_app = generate_main_rs(false, false, false);
+/// let full_app = generate_main_rs(false, false, false, BuildScriptMode::Generated);
 /// assert!(full_app.contains("impl AppSession"));
 /// assert!(full_app.contains("impl_job_registry!"));
 /// assert!(full_app.contains("CronRegistry"));
 ///
 /// // Generate minimal application
-/// let minimal_app = generate_main_rs(true, true, true);
+/// let minimal_app = generate_main_rs(true, true, true, BuildScriptMode::Generated);
 /// assert!(!minimal_app.contains("Session"));
 /// assert!(!minimal_app.contains("jobs::"));
 /// assert!(!minimal_app.contains("cron::"));
@@ -1162,7 +1190,30 @@ use sqlx::PgPool;
     imports
 }
 
-fn generate_app_skeleton(no_jobs: bool, no_cron: bool) -> String {
+#[derive(Clone, Copy)]
+enum BuildScriptMode {
+    Generated,
+    Kept,
+}
+
+fn generate_app_skeleton(no_jobs: bool, no_cron: bool, mode: BuildScriptMode) -> String {
+    let (helper, expr) = match mode {
+        BuildScriptMode::Generated => ("", "cja::build_info!().git_sha"),
+        BuildScriptMode::Kept => (
+            r#"/// Prefer a nonblank `GIT_SHA` from cja-build or Docker. A build script
+/// preserved by `cja init` may emit only `VERGEN_GIT_SHA`.
+fn resolve_git_sha() -> &'static str {
+    [option_env!("GIT_SHA"), option_env!("VERGEN_GIT_SHA")]
+        .into_iter()
+        .flatten()
+        .find(|sha| !sha.trim().is_empty())
+        .unwrap_or("unknown")
+}
+
+"#,
+            "resolve_git_sha()",
+        ),
+    };
     r#"
 #[derive(Clone)]
 struct AppState {
@@ -1179,13 +1230,13 @@ impl AppState {
     }
 }
 
-impl cja::app_state::AppState for AppState {
+@@SHA_HELPER@@impl cja::app_state::AppState for AppState {
     fn version(&self) -> &'static str {
         cja::build_info!().version
     }
 
     fn git_sha(&self) -> &'static str {
-        cja::build_info!().git_sha
+        @@SHA_EXPR@@
     }
 
     fn db(&self) -> &sqlx::PgPool {
@@ -1222,6 +1273,8 @@ fn routes(app_state: AppState) -> axum::Router {
         .with_state(app_state)
 }
 "#
+    .replace("@@SHA_HELPER@@", helper)
+    .replace("@@SHA_EXPR@@", expr)
     .replace("@@BOOT@@", &generate_boot_block(no_jobs, no_cron))
 }
 
@@ -1456,14 +1509,19 @@ mod cron {{
     )
 }
 
-fn generate_main_rs(no_cron: bool, no_jobs: bool, no_sessions: bool) -> String {
+fn generate_main_rs(
+    no_cron: bool,
+    no_jobs: bool,
+    no_sessions: bool,
+    mode: BuildScriptMode,
+) -> String {
     let mut content = String::new();
 
     // Add imports
     content.push_str(&generate_imports(no_sessions, no_jobs));
 
     // Add app skeleton (AppState, main via cja::run, setup_db_pool, routes)
-    content.push_str(&generate_app_skeleton(no_jobs, no_cron));
+    content.push_str(&generate_app_skeleton(no_jobs, no_cron, mode));
 
     // Add session handler
     content.push_str(generate_session_handler(no_sessions));
@@ -1483,9 +1541,23 @@ fn generate_main_rs(no_cron: bool, no_jobs: bool, no_sessions: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn kept_build_script_wiring() {
+        let main_rs = generate_main_rs(false, false, false, BuildScriptMode::Kept);
+        assert!(main_rs.contains("cja::build_info!().version"));
+        assert!(!main_rs.contains("cja::build_info!().git_sha"));
+        assert!(main_rs.contains("fn resolve_git_sha() -> &'static str"));
+        let git = main_rs.find(r#"option_env!("GIT_SHA")"#).unwrap();
+        let vergen = main_rs.find(r#"option_env!("VERGEN_GIT_SHA")"#).unwrap();
+        assert!(git < vergen);
+        assert!(main_rs.contains("resolve_git_sha()\n    }"));
+        assert!(!main_rs.contains("@@SHA_"));
+    }
+
     use super::{
-        DepPin, build_cli, generate_cargo_toml, generate_main_rs, is_usable_git_sha,
-        resolve_dep_pin, rev_failure_hint,
+        BuildScriptMode, DepPin, build_cli, generate_cargo_toml, generate_main_rs,
+        is_usable_git_sha, resolve_dep_pin, rev_failure_hint,
     };
 
     #[test]
@@ -1496,7 +1568,8 @@ mod tests {
             (true, true, false),
             (true, true, true),
         ] {
-            let main_rs = generate_main_rs(no_cron, no_jobs, no_sessions);
+            let main_rs =
+                generate_main_rs(no_cron, no_jobs, no_sessions, BuildScriptMode::Generated);
             assert!(
                 main_rs.contains("cja::db::connect_and_migrate"),
                 "{no_cron}/{no_jobs}/{no_sessions}"
@@ -1529,7 +1602,8 @@ mod tests {
             (true, true, false),
             (true, true, true),
         ] {
-            let main_rs = generate_main_rs(no_cron, no_jobs, no_sessions);
+            let main_rs =
+                generate_main_rs(no_cron, no_jobs, no_sessions, BuildScriptMode::Generated);
             assert!(
                 main_rs.contains("#[typed_path(\"/\")]"),
                 "route declaration missing: {no_cron}/{no_jobs}/{no_sessions}"
@@ -1551,7 +1625,7 @@ mod tests {
 
     #[test]
     fn full_featured_wiring_matches_current_api() {
-        let main_rs = generate_main_rs(false, false, false);
+        let main_rs = generate_main_rs(false, false, false, BuildScriptMode::Generated);
         assert!(main_rs.contains("cja::run("));
         assert!(main_rs.contains(
             r#"TracingConfig::new(env!("CARGO_CRATE_NAME")).version(env!("CARGO_PKG_VERSION"))"#
@@ -1577,6 +1651,9 @@ mod tests {
         }
         assert!(main_rs.contains("cja::build_info!().version"));
         assert!(main_rs.contains("cja::build_info!().git_sha"));
+        assert!(!main_rs.contains("resolve_git_sha"));
+        assert!(!main_rs.contains("VERGEN_GIT_SHA"));
+        assert!(!main_rs.contains("@@SHA_"));
         assert!(main_rs.contains(".merge(cja::server::health_router::<AppState>())"));
         assert!(main_rs.contains("jobs::Jobs,"));
         assert!(main_rs.contains("cja::impl_job_registry!(crate::AppState, ExampleJob)"));

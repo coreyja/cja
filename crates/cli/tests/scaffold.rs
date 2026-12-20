@@ -3,6 +3,7 @@
 //! locally with `cargo test -p cja-cli --test scaffold -- --ignored --nocapture`.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -103,10 +104,11 @@ fn patch_cja_dep_to_checkout(manifest: &Path, cja_path: &Path) {
 ///
 /// Returns `(success, stderr)` so the canary in `generated_projects_compile`
 /// can reuse the same env and gate for its positive control.
-fn run_cargo_check(project: &Path) -> (bool, String) {
+fn scaffold_cargo(project: &Path) -> std::process::Command {
     let target = std::env::temp_dir().join("cja-cli-scaffold-check-target");
-    let output = std::process::Command::new("cargo")
-        .args(["check", "--message-format=short"])
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.env_remove("GIT_SHA")
+        .env_remove("VERGEN_GIT_SHA")
         .current_dir(project)
         .env("CARGO_TARGET_DIR", &target)
         .env("CARGO_INCREMENTAL", "0")
@@ -122,7 +124,12 @@ fn run_cargo_check(project: &Path) -> (bool, String) {
         .env_remove("SQLX_OFFLINE_DIR")
         // Dropped so the generated project's intermediates stay under this
         // test's own target dir rather than a shared build dir.
-        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR");
+    cmd
+}
+fn run_cargo_check(project: &Path) -> (bool, String) {
+    let output = scaffold_cargo(project)
+        .args(["check", "--message-format=short"])
         .output()
         .expect("failed to spawn cargo");
     (
@@ -189,6 +196,21 @@ fn generated_projects_compile() {
         cargo_check_generated(&project, "myapp", &format!("cja new {flags:?}"));
     }
 
+    for (name, script, expected) in [
+        ("nosha-keep", "fn main() {}\n", "unknown"),
+        (
+            "vergen-keep",
+            "fn main() { println!(\"cargo:rustc-env=VERGEN_GIT_SHA=vergen-scaffold-sha\"); }\n",
+            "vergen-scaffold-sha",
+        ),
+        (
+            "both-keep",
+            "fn main() { println!(\"cargo:rustc-env=GIT_SHA=primary-sha\"); println!(\"cargo:rustc-env=VERGEN_GIT_SHA=secondary-sha\"); }\n",
+            "primary-sha",
+        ),
+    ] {
+        check_kept_script(&cja_path, name, script, expected);
+    }
     // `cja init` into a minimal edition-2021 binary crate, so the init path's
     // generated code is compile-checked too. `init` shells out to real
     // `cargo add` invocations, so this needs network — fine in CI.
@@ -217,8 +239,26 @@ edition = "2021"
         .assert()
         .success();
 
+    assert_eq!(
+        fs::read(dir.child("src/main.rs").path()).unwrap(),
+        b"fn main() {}"
+    );
+    assert_init_target_layout(dir.path(), "myinitapp", "myinitapp-cja");
+    let generated = fs::read_to_string(dir.child("src/bin/myinitapp-cja.rs").path()).unwrap();
+    assert!(generated.contains("cja::build_info!().git_sha"));
+    assert!(!generated.contains("VERGEN_GIT_SHA"));
     patch_cja_dep_to_checkout(dir.child("Cargo.toml").path(), &cja_path);
     cargo_check_generated(dir.path(), "myinitapp", "cja init");
+    let build = scaffold_cargo(dir.path())
+        .args(["build", "--bins"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
 
     // Positive control for the warning gate (same test so CI's "1 passed"
     // grep holds): plant a warning in a default-generated project and assert
@@ -246,4 +286,114 @@ edition = "2021"
          produced no matching lines, so the gate no longer detects \
          generated-code warnings.\nfull stderr:\n{stderr}"
     );
+}
+
+fn cargo_metadata_bins(dir: &Path) -> Vec<(String, String)> {
+    let output = std::process::Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(dir)
+        .env("CARGO_TERM_COLOR", "never")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut bins: Vec<_> = value["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|p| p["targets"].as_array().unwrap())
+        .filter(|t| t["kind"].as_array().unwrap().iter().any(|k| k == "bin"))
+        .map(|t| {
+            (
+                t["name"].as_str().unwrap().to_owned(),
+                t["src_path"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    bins.sort();
+    bins
+}
+
+fn assert_init_target_layout(project: &Path, package: &str, cja_bin: &str) {
+    let bins = cargo_metadata_bins(project);
+    for (name, path) in [
+        (package, "src/main.rs".to_owned()),
+        (cja_bin, format!("src/bin/{cja_bin}.rs")),
+    ] {
+        assert!(
+            bins.iter().any(|(n, p)| n == name && p.ends_with(&path)),
+            "missing {name} at {path}: {bins:?}"
+        );
+    }
+}
+
+fn check_kept_script(cja_path: &Path, name: &str, build_rs: &str, expected: &str) {
+    let dir = assert_fs::TempDir::new().unwrap();
+    let bin = format!("{name}-cja");
+    dir.child("Cargo.toml").write_str(&format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n")).unwrap();
+    dir.child("src/main.rs").write_str("fn main() {}").unwrap();
+    dir.child("build.rs").write_str(build_rs).unwrap();
+    Command::cargo_bin("cja")
+        .unwrap()
+        .args(["init", "--branch", "main", "--bin-name", &bin])
+        .current_dir(dir.path())
+        .timeout(Duration::from_mins(5))
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read(dir.child("src/main.rs").path()).unwrap(),
+        b"fn main() {}"
+    );
+    assert_eq!(
+        fs::read(dir.child("build.rs").path()).unwrap(),
+        build_rs.as_bytes()
+    );
+    assert_init_target_layout(dir.path(), name, &bin);
+    patch_cja_dep_to_checkout(dir.child("Cargo.toml").path(), cja_path);
+    cargo_check_generated(dir.path(), name, "cja init with kept build script");
+    let probe=r#"
+#[cfg(test)]
+mod scaffold_probe {
+    #[tokio::test]
+    async fn reported_sha() {
+        let state = super::AppState {
+            db: sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/cja_scaffold_check_unreachable").unwrap(),
+            cookie_key: super::CookieKey::generate(),
+        };
+        assert_eq!(cja::app_state::AppState::git_sha(&state), EXPECTED_LITERAL);
+        assert_eq!(cja::app_state::AppState::version(&state), "0.1.0");
+    }
+}
+"#.replace("EXPECTED_LITERAL",&format!("{expected:?}"));
+    fs::OpenOptions::new()
+        .append(true)
+        .open(dir.path().join(format!("src/bin/{bin}.rs")))
+        .unwrap()
+        .write_all(probe.as_bytes())
+        .unwrap();
+    let output = scaffold_cargo(dir.path())
+        .args([
+            "test",
+            "--bin",
+            &bin,
+            "scaffold_probe::reported_sha",
+            "--",
+            "--exact",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout.contains("test scaffold_probe::reported_sha ... ok")
+            && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "{name}: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    println!("{name} verified {expected}");
 }
