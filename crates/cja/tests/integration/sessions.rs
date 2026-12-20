@@ -1014,6 +1014,14 @@ mod cross_site_guard {
     }
 
     #[tokio::test]
+    async fn cross_site_head_is_served() {
+        let (state, _guard) = setup().await;
+        send(&state, "HEAD", "/both", Some("cross-site"), None, None)
+            .await
+            .assert_minted();
+    }
+
+    #[tokio::test]
     async fn cross_site_put_is_blocked() {
         let (state, _guard) = setup().await;
         send(&state, "PUT", "/both", Some("cross-site"), None, None)
@@ -1065,6 +1073,21 @@ mod cross_site_guard {
         send(&state, "POST", "/auth/logout", Some("none"), None, None)
             .await
             .assert_minted();
+    }
+
+    #[tokio::test]
+    async fn cross_site_padded_fetch_site_is_blocked() {
+        let (state, _guard) = setup().await;
+        send(
+            &state,
+            "POST",
+            "/auth/logout",
+            Some(" cross-site "),
+            None,
+            None,
+        )
+        .await
+        .assert_blocked();
     }
 
     #[tokio::test]
@@ -1198,7 +1221,7 @@ mod browser {
         path: String,
         method: String,
         sec_fetch_site: Option<String>,
-        had_cookie: bool,
+        had_session_cookie: bool,
         status: u16,
         set_cookie: bool,
     }
@@ -1234,7 +1257,17 @@ mod browser {
             .get("sec-fetch-site")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let had_cookie = req.headers().contains_key(http::header::COOKIE);
+        let had_session_cookie = req
+            .headers()
+            .get_all(http::header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .any(|pair| {
+                pair.trim()
+                    .split_once('=')
+                    .is_some_and(|(name, _)| name == SESSION_COOKIE_NAME)
+            });
         let response = next.run(req).await;
         let set_cookie = response
             .headers()
@@ -1248,7 +1281,7 @@ mod browser {
             path,
             method,
             sec_fetch_site,
-            had_cookie,
+            had_session_cookie,
             status: response.status().as_u16(),
             set_cookie,
         });
@@ -1546,7 +1579,7 @@ mod browser {
 
         let summary = format!(
             "BROWSER_CHECK status={} set_cookie={} rows_delta={:+} cookie={} marker={} \
-             check_cookie={} check_set_cookie={}",
+             check_session_cookie={} check_set_cookie={}",
             obs.logout.status,
             obs.logout.set_cookie,
             obs.rows_delta,
@@ -1556,7 +1589,7 @@ mod browser {
                 "replaced"
             },
             if obs.marker_same { "SAME" } else { "DIFFERENT" },
-            obs.check.had_cookie,
+            obs.check.had_session_cookie,
             obs.check.set_cookie,
         );
         println!("{summary}");
@@ -1569,9 +1602,12 @@ mod browser {
             Some("cross-site"),
             "{summary}"
         );
-        assert!(!obs.logout.had_cookie, "POST carried a cookie: {summary}");
+        assert!(
+            !obs.logout.had_session_cookie,
+            "POST carried a cookie: {summary}"
+        );
         assert!(obs.original_row_exists, "original row missing: {summary}");
-        assert!(obs.check.had_cookie, "{summary}");
+        assert!(obs.check.had_session_cookie, "{summary}");
         assert!(!obs.check.set_cookie, "{summary}");
         // The real gate: the fixed outcome.
         assert!(
