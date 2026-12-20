@@ -342,6 +342,22 @@ pub trait AppSession: Sized {
 /// This extractor automatically handles session creation and loading based on cookies.
 /// If no session exists, a new one is created automatically.
 ///
+/// # Cross-site guard
+///
+/// A non-safe request (anything but GET, HEAD, OPTIONS, TRACE, QUERY) that
+/// the browser marks `Sec-Fetch-Site: cross-site` and that carries no usable
+/// session cookie is rejected with `403 Forbidden`; no session row is created
+/// and no cookie is written. Otherwise a cross-site form POST (the
+/// `SameSite=Lax` cookie is not sent) would mint a fresh anonymous session
+/// whose `Set-Cookie` replaces the victim's real cookie, forcing a sign-out.
+///
+/// The boundary is the private cookie lookup: a decryptable cookie is never
+/// blocked (a decrypted non-UUID, a missing row, or a load error follow the
+/// existing paths). `same-origin`, `same-site`, `none`, an absent or
+/// unparseable header, and safe methods behave as before. Cross-site requests
+/// that do carry a valid session cookie are served as before: this is a
+/// forced-sign-out fix, not a CSRF mechanism.
+///
 /// # Example
 ///
 /// ```rust
@@ -417,7 +433,15 @@ impl<A: AppState + Send + Sync, S: AppSession + Send + Sync> FromRequestParts<A>
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        let Some(session_cookie) = cookies.get(SESSION_COOKIE_NAME) else {
+        let session_cookie = cookies.get(SESSION_COOKIE_NAME);
+        if !parts.method.is_safe() && is_cross_site(parts) && session_cookie.is_none() {
+            tracing::debug!(
+                method = %parts.method,
+                "cross-site cookieless request rejected (no session mint)"
+            );
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let Some(session_cookie) = session_cookie else {
             return create_session(state, &cookies).await;
         };
 
@@ -438,6 +462,17 @@ impl<A: AppState + Send + Sync, S: AppSession + Send + Sync> FromRequestParts<A>
             }
         }
     }
+}
+
+/// True only for an explicit `Sec-Fetch-Site: cross-site` header
+/// (trimmed, ASCII case-insensitive). Absent or unparseable values are NOT
+/// cross-site (non-browser clients are assumed not to carry this header).
+fn is_cross_site(parts: &http::request::Parts) -> bool {
+    parts
+        .headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
 }
 
 /// Refresh `updated_at` at most once per [`ACTIVITY_REFRESH_MIN_INTERVAL`]
