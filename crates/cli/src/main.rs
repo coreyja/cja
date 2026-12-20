@@ -30,7 +30,16 @@
 //!
 //! ```text
 //! my-project/
-//! ├── Cargo.toml          # Project dependencies and metadata
+//! ├── Cargo.toml          # Project dependencies, metadata and `[lints]`
+//! ├── rust-toolchain.toml # Toolchain pinned to the channel cja itself builds with
+//! ├── sqlx.toml           # Type overrides for `query!` (jiff date/time wrappers)
+//! ├── deny.toml           # `cargo deny check bans` policy
+//! ├── Dockerfile          # cargo-chef build, `GIT_SHA` build arg
+//! ├── fly.toml            # Fly.io config (always-on when jobs/cron are enabled)
+//! ├── .mise.toml          # Local `DATABASE_URL`
+//! ├── .gitignore
+//! ├── .dockerignore
+//! ├── .github/workflows/ci.yml  # Calls cja's reusable CI workflows (see docs/ci.md)
 //! ├── src/
 //! │   └── main.rs         # Application entry point with conditional features
 //! └── migrations/         # Your app's own migrations — cja's are merged in and run at boot via `cja::db::connect_and_migrate`
@@ -597,6 +606,9 @@ fn create_project(
     fs::write(project_path.join("migrations").join(".gitkeep"), "")
         .context("Failed to write migrations/.gitkeep")?;
 
+    // The workflow ref mirrors the Cargo pin; project it before `pin` moves.
+    let source_ref = workflow_ref(&pin);
+
     // Create Cargo.toml
     let cargo_toml_content = generate_cargo_toml(
         project_name,
@@ -622,6 +634,47 @@ fn create_project(
 
     fs::write(project_path.join("sqlx.toml"), SQLX_TOML).context("Failed to write sqlx.toml")?;
 
+    // Cron requires jobs, so jobs alone decide whether the app must stay up.
+    let always_on = !no_jobs;
+    let slug = github_slug(github_repo);
+    fs::create_dir_all(project_path.join(".github/workflows"))
+        .context("Failed to create .github/workflows directory")?;
+    fs::write(
+        project_path.join("rust-toolchain.toml"),
+        generate_rust_toolchain_toml(),
+    )
+    .context("Failed to write rust-toolchain.toml")?;
+    fs::write(
+        project_path.join("Dockerfile"),
+        generate_dockerfile(project_name),
+    )
+    .context("Failed to write Dockerfile")?;
+    fs::write(
+        project_path.join("fly.toml"),
+        generate_fly_toml(project_name, always_on),
+    )
+    .context("Failed to write fly.toml")?;
+    fs::write(project_path.join("deny.toml"), DENY_TOML).context("Failed to write deny.toml")?;
+    fs::write(
+        project_path.join(".mise.toml"),
+        generate_mise_toml(&format!("{project_name}_dev")),
+    )
+    .context("Failed to write .mise.toml")?;
+    fs::write(project_path.join(".gitignore"), GITIGNORE).context("Failed to write .gitignore")?;
+    fs::write(project_path.join(".dockerignore"), DOCKERIGNORE)
+        .context("Failed to write .dockerignore")?;
+    let ci_written = if let Some(slug) = &slug {
+        fs::write(
+            project_path.join(".github/workflows/ci.yml"),
+            generate_ci_yml(slug, source_ref, &format!("{project_name}_test")),
+        )
+        .context("Failed to write .github/workflows/ci.yml")?;
+        true
+    } else {
+        eprintln!("{UNSUPPORTED_CI_URL_WARNING}");
+        false
+    };
+
     println!("Created new CJA project '{project_name}'");
     println!("\nTo run it:");
     println!("  cd {project_name}");
@@ -631,6 +684,7 @@ fn create_project(
         "\ncja and your app share the `_sqlx_migrations` table; if you use the \
          sqlx CLI on this database, pass `--ignore-missing`."
     );
+    print_next_steps(ci_written);
 
     Ok(())
 }
@@ -699,7 +753,9 @@ fn init_project(
         .cloned()
         .unwrap_or_else(|| package_name.to_owned());
     // A same-name explicit target silently replaces Cargo's inferred main.
-    let has_main = Path::new("src/main.rs").try_exists()?;
+    let has_main = Path::new("src/main.rs")
+        .try_exists()
+        .context("Failed to check whether src/main.rs exists")?;
     let declares_bin = |name: &str| {
         toml_value
             .get("bin")
@@ -728,18 +784,79 @@ fn init_project(
 
     let bin_dir = Path::new("src").join("bin");
     let entry = bin_dir.join(&bin_name).join("main.rs");
-    if entry.try_exists()? {
+    if entry
+        .try_exists()
+        .with_context(|| format!("Failed to check whether {} exists", entry.display()))?
+    {
         anyhow::bail!(
             "Binary target '{bin_name}' already exists at '{}'. Pass --bin-name with a different name",
             entry.display()
         );
     }
     let bin_file_path = bin_dir.join(format!("{bin_name}.rs"));
-    if bin_file_path.try_exists()? {
+    if bin_file_path
+        .try_exists()
+        .with_context(|| format!("Failed to check whether {} exists", bin_file_path.display()))?
+    {
         anyhow::bail!("Binary file '{}' already exists", bin_file_path.display());
     }
     fs::create_dir_all(&bin_dir).context("Failed to create src/bin directory")?;
 
+    ensure_migrations_dir()?;
+
+    // The workflow ref mirrors the Cargo pin.
+    let source_ref = workflow_ref(&pin);
+
+    // Add dependencies
+    add_dependencies(github_repo, &pin)?;
+
+    // Update Cargo.toml with [[bin]] section
+    update_cargo_toml_bin(&bin_name)?;
+
+    // Create the binary file
+    let build_rs_path = Path::new("build.rs");
+    let mode = if build_rs_path
+        .try_exists()
+        .context("Failed to check whether build.rs exists")?
+    {
+        BuildScriptMode::Kept
+    } else {
+        BuildScriptMode::Generated
+    };
+    let main_content = generate_main_rs(no_cron, no_jobs, no_sessions, mode);
+    fs::write(&bin_file_path, main_content)
+        .with_context(|| format!("Failed to write {}", bin_file_path.display()))?;
+
+    // Create build.rs if it doesn't exist
+    if !build_rs_path.exists() {
+        let build_rs_content = generate_build_rs();
+        fs::write(build_rs_path, build_rs_content).context("Failed to write build.rs")?;
+    }
+
+    let sqlx_toml_path = Path::new("sqlx.toml");
+    if !sqlx_toml_path.exists() {
+        fs::write(sqlx_toml_path, SQLX_TOML).context("Failed to write sqlx.toml")?;
+    }
+
+    let (created, ci_written) =
+        write_init_artifacts(package_name, &bin_name, no_jobs, github_repo, source_ref)?;
+
+    append_lints_if_absent()?;
+
+    println!("Successfully initialized CJA in your project!");
+    println!("Binary created at: {}", bin_file_path.display());
+    if !created.is_empty() {
+        println!("Also created: {}", created.join(", "));
+    }
+    println!("\nTo run your CJA application:");
+    println!("  cargo run --bin {bin_name}");
+    print_next_steps(ci_written);
+
+    Ok(())
+}
+
+/// Creates `migrations/` if missing; warns when an existing one holds `.sql` files.
+fn ensure_migrations_dir() -> Result<()> {
     // Create migrations directory if it doesn't exist
     let migrations_dir = Path::new("migrations");
     if migrations_dir.exists() {
@@ -765,39 +882,122 @@ fn init_project(
             .context("Failed to write migrations/.gitkeep")?;
     }
 
-    // Add dependencies
-    add_dependencies(github_repo, &pin)?;
+    Ok(())
+}
 
-    // Update Cargo.toml with [[bin]] section
-    update_cargo_toml_bin(&bin_name)?;
+/// Writes the deploy artifacts `cja init` adds. Never overwrites an existing
+/// file. Returns the files created and whether a ci.yml caller was written.
+fn write_init_artifacts(
+    package_name: &str,
+    bin_name: &str,
+    no_jobs: bool,
+    github_repo: Option<&String>,
+    source_ref: &str,
+) -> Result<(Vec<&'static str>, bool)> {
+    let mut created: Vec<&str> = Vec::new();
+    for (path, contents, what) in [
+        (
+            "rust-toolchain.toml",
+            generate_rust_toolchain_toml(),
+            "rust-toolchain.toml",
+        ),
+        ("Dockerfile", generate_dockerfile(bin_name), "Dockerfile"),
+        (
+            "fly.toml",
+            generate_fly_toml(package_name, !no_jobs),
+            "fly.toml",
+        ),
+        ("deny.toml", DENY_TOML.to_string(), "deny.toml"),
+        (
+            ".mise.toml",
+            generate_mise_toml(&format!("{package_name}_dev")),
+            ".mise.toml",
+        ),
+        (".gitignore", GITIGNORE.to_string(), ".gitignore"),
+        (".dockerignore", DOCKERIGNORE.to_string(), ".dockerignore"),
+    ] {
+        if write_if_absent(Path::new(path), &contents, what)? {
+            created.push(what);
+        }
+    }
 
-    // Create the binary file
-    let build_rs_path = Path::new("build.rs");
-    let mode = if build_rs_path.try_exists()? {
-        BuildScriptMode::Kept
+    let ci_written = if let Some(slug) = github_slug(github_repo) {
+        let workflows_dir = Path::new(".github/workflows");
+        fs::create_dir_all(workflows_dir).context("Failed to create .github/workflows")?;
+        let wrote = write_if_absent(
+            &workflows_dir.join("ci.yml"),
+            &generate_ci_yml(&slug, source_ref, &format!("{package_name}_test")),
+            "ci.yml",
+        )?;
+        if wrote {
+            created.push(".github/workflows/ci.yml");
+        }
+        wrote
     } else {
-        BuildScriptMode::Generated
+        eprintln!("{UNSUPPORTED_CI_URL_WARNING}");
+        false
     };
-    let main_content = generate_main_rs(no_cron, no_jobs, no_sessions, mode);
-    fs::write(&bin_file_path, main_content)
-        .with_context(|| format!("Failed to write {}", bin_file_path.display()))?;
 
-    // Create build.rs if it doesn't exist
-    if !build_rs_path.exists() {
-        let build_rs_content = generate_build_rs();
-        fs::write(build_rs_path, build_rs_content).context("Failed to write build.rs")?;
+    Ok((created, ci_written))
+}
+
+const UNSUPPORTED_CI_URL_WARNING: &str = "Warning: --github must be an https://github.com/ URL for reusable \
+     CI workflows; .github/workflows/ci.yml was not generated.";
+
+/// Shared tail of the `new`/`init` output about CI and deploys.
+fn print_next_steps(ci_written: bool) {
+    println!("\nNext steps:");
+    println!("  git init && git add . && git commit -m \"initial commit\"");
+    println!("  # .mise.toml sets DATABASE_URL for mise users; others export it");
+    if ci_written {
+        println!(
+            "  # CI: .github/workflows/ci.yml calls cja's reusable workflows (coreyja/cja docs/ci.md)"
+        );
+        println!("  # Deploy is off. First configure the app with fly launch --no-deploy.");
+        // DATABASE_URL is required at boot (setup_db_pool wrap_err's without
+        // it), so the Fly app secret must exist before the first push-to-main
+        // deploy, or the machine crash-loops on a "healthy" deploy.
+        println!("  #   flyctl secrets set DATABASE_URL=... (app boot requires it!)");
+        println!(
+            "  # Set a stable Fly COOKIE_KEY for sessions and map the GitHub secret FLY_API_TOKEN."
+        );
+        println!(
+            "  # Then set repository variable FLY_DEPLOY_ENABLED=true for future pushes to main."
+        );
+    } else {
+        println!("  # For manual CI adoption see coreyja/cja docs/ci.md.");
     }
+}
 
-    let sqlx_toml_path = Path::new("sqlx.toml");
-    if !sqlx_toml_path.exists() {
-        fs::write(sqlx_toml_path, SQLX_TOML).context("Failed to write sqlx.toml")?;
+/// Writes `contents` to `path` unless it already exists. Returns whether the
+/// file was written.
+fn write_if_absent(path: &Path, contents: &str, what: &str) -> Result<bool> {
+    if path.exists() {
+        println!("  ⏭️  Skipping {what} (already exists)");
+        return Ok(false);
     }
+    fs::write(path, contents).with_context(|| format!("Failed to write {what}"))?;
+    Ok(true)
+}
 
-    println!("Successfully initialized CJA in your project!");
-    println!("Binary created at: {}", bin_file_path.display());
-    println!("\nTo run your CJA application:");
-    println!("  cargo run --bin {bin_name}");
-
+/// Appends the cja lint tables to `Cargo.toml` unless it already has `[lints]`.
+fn append_lints_if_absent() -> Result<()> {
+    let path = Path::new("Cargo.toml");
+    let content = fs::read_to_string(path).context("Failed to read Cargo.toml")?;
+    let table: toml::Table = content
+        .parse()
+        .context("Failed to parse Cargo.toml for lints")?;
+    if table.contains_key("lints") {
+        println!("  ⏭️  Skipping [lints] (already in Cargo.toml)");
+        return Ok(());
+    }
+    let mut updated = content;
+    if !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push('\n');
+    updated.push_str(LINTS_TOML);
+    fs::write(path, updated).context("Failed to append [lints] to Cargo.toml")?;
     Ok(())
 }
 
@@ -1026,19 +1226,263 @@ async-trait = "0.1"
 
 [build-dependencies]
 cja-build = {{ git = "{repo}", {pin}, default-features = false }}
-"#
+
+{LINTS_TOML}"#
     )
 }
 
 /// `sqlx.toml` for generated apps: `query!`/`query_as!` decode Postgres
-/// date/time columns as cja's jiff-sqlx wrappers, which convert into jiff types
-/// with `.into()`.
+/// date/time columns (and `TIMESTAMPTZ[]`/`DATE[]` arrays) as cja's jiff-sqlx
+/// wrappers, which convert into jiff types with `.into()`.
 const SQLX_TOML: &str = r#"[macros.type-overrides]
 'TIMESTAMPTZ' = "cja::jiff_sqlx::Timestamp"
 'TIMESTAMP' = "cja::jiff_sqlx::DateTime"
 'DATE' = "cja::jiff_sqlx::Date"
 'TIME' = "cja::jiff_sqlx::Time"
+'TIMESTAMPTZ[]' = "Vec<cja::jiff_sqlx::Timestamp>"
+'DATE[]' = "Vec<cja::jiff_sqlx::Date>"
 "#;
+
+/// Lint tables appended to generated manifests; the same policy cja's own
+/// workspace enforces.
+const LINTS_TOML: &str = r#"[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+blocks_in_conditions = "allow"
+must_use_candidate = "allow"
+no_effect_underscore_binding = "allow"
+items_after_statements = "allow"
+
+[lints.rust]
+unsafe_code = "forbid"
+"#;
+
+/// Rust channel pinned in the generated rust-toolchain.toml and the
+/// cargo-chef Dockerfile base image. Read from the workspace's own
+/// rust-toolchain.toml by build.rs, and pinned by
+/// `templates_pin_the_workspace_toolchain`.
+const TEMPLATE_RUST_CHANNEL: &str = env!("CJA_TEMPLATE_RUST_CHANNEL");
+
+/// cargo-chef version baked into the generated Dockerfile's base image tag.
+const TEMPLATE_CARGO_CHEF: &str = "0.1.78";
+
+const DENY_TOML: &str = r#"[bans]
+deny = [
+  # EOL TLS stacks: rustls < 0.23 and rustls-webpki < 0.103.16 never get the
+  # distrusted-intermediate SPKI checks (rustls/webpki#546). Keep them out of
+  # every app built on cja.
+  { name = "rustls", version = "<0.23" },
+  { name = "rustls-webpki", version = "<0.103.16" },
+]
+
+[sources.allow-org]
+# 1 or more github.com organizations to allow git sources for
+github = ["coreyja", "coreyja-studio"]
+"#;
+
+const GITIGNORE: &str = "/target\n.env\n";
+
+const DOCKERIGNORE: &str = ".git\ntarget\n.env\n";
+
+fn generate_rust_toolchain_toml() -> String {
+    format!(
+        "[toolchain]\nchannel = \"{TEMPLATE_RUST_CHANNEL}\"\ncomponents = [\"rustfmt\", \"clippy\"]\n"
+    )
+}
+
+/// Four-stage cargo-chef Dockerfile. The `-bookworm` builder suffix matching
+/// the `debian:bookworm-slim` runtime is load-bearing: a newer-glibc builder
+/// produces binaries that crash-loop with `GLIBC_2.3x not found`.
+fn generate_dockerfile(bin: &str) -> String {
+    format!(
+        r#"FROM lukemathwalker/cargo-chef:{TEMPLATE_CARGO_CHEF}-rust-{TEMPLATE_RUST_CHANNEL}-bookworm AS chef
+WORKDIR /app
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+COPY --from=planner /app/recipe.json recipe.json
+# Dependency layer: cached unless Cargo.toml / Cargo.lock change.
+RUN cargo chef cook --release --recipe-path recipe.json
+COPY . .
+# Declared after `cook` so a new commit doesn't invalidate the
+# dependency layer, and passed by CI (`flyctl deploy --build-arg
+# GIT_SHA=...`). .dockerignore excludes .git, so the empty default
+# means "unknown" rather than a stale in-image SHA.
+ARG GIT_SHA=
+ENV GIT_SHA=${{GIT_SHA}} SQLX_OFFLINE=true
+RUN cargo build --release --bin {bin}
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /app/target/release/{bin} /usr/local/bin/{bin}
+# Build-time glibc guard: builder and runtime are both bookworm, but a
+# base-image drift or a new C dependency would otherwise only surface
+# as a deploy crash-loop (`GLIBC_2.3x not found`) — a green build proves
+# nothing. ldd reports missing symbols without executing the binary.
+RUN ! ldd /usr/local/bin/{bin} 2>&1 | grep -F 'not found'
+ENV PORT=8080
+EXPOSE 8080
+CMD ["{bin}"]
+"#
+    )
+}
+
+fn generate_fly_toml(app: &str, always_on: bool) -> String {
+    let scaling = if always_on {
+        r#"  # This app runs jobs and cron, so its machine must never sleep: a stopped
+  # machine stops the cron scheduler and job worker. Always-on costs roughly
+  # $2/mo on shared-cpu-1x. A server-only app can instead set
+  # `auto_stop_machines = "stop"` and `min_machines_running = 0`.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1"#
+    } else {
+        r#"  # Server-only app: scale to zero when idle. Apps that run jobs or cron
+  # must instead keep one machine always running.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0"#
+    };
+    format!(
+        r#"# `flyctl launch` replaces the app name with the one it creates; everything
+# else is ready to deploy.
+app = "{app}"
+primary_region = "ewr"
+
+[env]
+  PORT = "8080"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+{scaling}
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    path = "/health"
+    timeout = "10s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
+"#
+    )
+}
+
+/// The ref the generated `uses:` lines point at, mirroring the Cargo pin.
+fn workflow_ref<'a>(pin: &DepPin<'a>) -> &'a str {
+    match pin {
+        DepPin::Rev(sha) => sha,
+        DepPin::Branch(name) => name,
+        DepPin::MainFallback => "main",
+    }
+}
+
+fn yaml_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn generate_ci_yml(slug: &str, source_ref: &str, db_name: &str) -> String {
+    let uses =
+        |file: &str| yaml_single_quote(&format!("{slug}/.github/workflows/{file}@{source_ref}"));
+    let template = r#"name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  fmt:
+    uses: @FMT@
+
+  clippy:
+    uses: @CLIPPY@
+
+  test:
+    uses: @TEST@
+    with:
+      db-name: @DB@
+
+  sqlx-check:
+    uses: @SQLX@
+    with:
+      db-name: @DB@
+
+  cargo-deny:
+    name: Cargo Deny
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install cargo-binstall
+        run: curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+      - name: Install cargo-deny
+        # Pinned: an unpinned `cargo binstall <tool>` resolves "latest"
+        # at build time and has broken CI/Docker builds the day a new
+        # release shipped (sqlx-cli 0.9.0, trunk 0.22.0). 0.22.3 was
+        # crates.io latest on 2026-12-20 — bump deliberately.
+        run: cargo binstall --no-confirm cargo-deny@0.22.3
+      - name: Run cargo deny
+        run: cargo deny check bans
+
+  # Unconditional call + `enabled` input. An `if:` on THIS job would
+  # never materialize the inner "Deploy to Fly.io" job, so a ruleset
+  # requiring that check leaves PRs BLOCKED with all-green checks
+  # (mull #880); the inner `if: inputs.enabled` reports "skipped",
+  # which rulesets accept (mull #1027, verified).
+  deploy:
+    needs: [fmt, clippy, test, sqlx-check, cargo-deny]
+    uses: @DEPLOY@
+    with:
+      enabled: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.FLY_DEPLOY_ENABLED == 'true' }}
+    # Explicit mapping, not `secrets: inherit`: inherit does not cross
+    # owner accounts (coreyja/cja is a user account; coreyja-studio and
+    # outside callers would get an empty token with no warning).
+    secrets:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+"#;
+    template
+        .replace("@FMT@", &uses("rust-fmt.yml"))
+        .replace("@CLIPPY@", &uses("rust-clippy.yml"))
+        .replace("@TEST@", &uses("rust-test-pg.yml"))
+        .replace("@SQLX@", &uses("rust-sqlx-check.yml"))
+        .replace("@DEPLOY@", &uses("fly-deploy.yml"))
+        .replace("@DB@", db_name)
+}
+
+fn generate_mise_toml(db_dev: &str) -> String {
+    format!(
+        "[env]\n# Local development database (unix socket; adjust for your setup).\nDATABASE_URL = \"postgres:///{db_dev}?host=/var/run/postgresql\"\n"
+    )
+}
+
+/// `owner/repo` for the `uses:` lines in the generated ci.yml, derived from
+/// the git dependency's repo. Only <https://github.com> (with an optional
+/// trailing `.git`) is supported; other hosts return `None` and ci.yml is
+/// skipped with a warning.
+fn github_slug(github_repo: Option<&String>) -> Option<String> {
+    let Some(repo) = github_repo else {
+        return Some("coreyja/cja".to_string());
+    };
+    let rest = repo.strip_prefix("https://github.com/")?;
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let mut parts = rest.split('/');
+    let (owner, name) = (parts.next()?, parts.next()?);
+    if owner.is_empty() || name.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    Some(format!("{owner}/{name}"))
+}
 
 /// Generates the `build.rs` content for a new CJA project.
 ///
@@ -1303,10 +1747,7 @@ struct SiteSession {
 
 #[async_trait::async_trait]
 impl AppSession for SiteSession {
-    async fn from_db(
-        pool: &sqlx::PgPool,
-        session_id: uuid::Uuid,
-    ) -> cja::Result<Option<Self>> {
+    async fn from_db(pool: &sqlx::PgPool, session_id: uuid::Uuid) -> cja::Result<Option<Self>> {
         let inner = sqlx::query_as::<_, CJASession>(
             "SELECT session_id, user_id, created_at, updated_at FROM sessions WHERE session_id = $1",
         )
@@ -1359,6 +1800,10 @@ async fn root(_: Home, Session(session): Session<SiteSession>) -> impl IntoRespo
 
 /// The generated `main()`: `cja::run` owns telemetry init and flush, and the
 /// `spawn_*` helpers honor `SERVER_DISABLED`/`JOBS_DISABLED`/`CRON_DISABLED`.
+///
+/// Ordering invariant: `spawn_server`, then `spawn_cron` (fallible builder),
+/// then `spawn_jobs`, then `run()`, so a cron configuration error exits before
+/// the jobs worker claims anything.
 fn generate_boot_block(no_jobs: bool, no_cron: bool) -> String {
     let mut main = String::from(
         r#"fn main() -> cja::Result<()> {
@@ -1378,6 +1823,22 @@ fn generate_boot_block(no_jobs: bool, no_cron: bool) -> String {
 "#,
     );
 
+    // Cron requires jobs, so --no-jobs omits this along with the cron module.
+    // Emitted BEFORE spawn_jobs: cron::worker() is fallible, and a builder
+    // error after the jobs worker spawns would drop the Supervisor without
+    // draining claimed jobs (the #128 scaffold review). spawn_cron honors
+    // CRON_DISABLED, so a disabled role never builds the registry.
+    if !no_cron && !no_jobs {
+        main.push_str(
+            r"                // Fallible cron config is built before the jobs worker
+                // starts claiming work: a builder error exits before
+                // anything is claimed, instead of aborting claimed
+                // jobs mid-run.
+                supervisor.spawn_cron(|| cron::worker(app_state.clone()))?;
+",
+        );
+    }
+
     if !no_jobs {
         main.push_str(
             r"                supervisor.spawn_jobs(
@@ -1386,14 +1847,6 @@ fn generate_boot_block(no_jobs: bool, no_cron: bool) -> String {
                     Duration::from_mins(1),
                     cja::jobs::DEFAULT_MAX_RETRIES,
                 );
-",
-        );
-    }
-
-    // Cron requires jobs, so --no-jobs omits this along with the cron module.
-    if !no_cron && !no_jobs {
-        main.push_str(
-            r"                supervisor.spawn_cron(|| cron::worker(app_state.clone()))?;
 ",
         );
     }
@@ -1448,29 +1901,25 @@ fn generate_cron_module(no_sessions: bool) -> String {
         // Keep the sessions table bounded: delete sessions idle 30+ days,
         // daily at 4am. `prune` returns an eyre error, which cron callbacks
         // cannot return (they need a `std::error::Error`), so log it here.
-        registry
-            .register_with_cron(
-                "prune-sessions",
-                Some("Delete sessions idle for 30+ days"),
-                "0 0 4 * * * *", // 7-field cja cron: sec min hour dom mon dow year
-                |state, _| {
-                    Box::pin(async move {
-                        // Field access, not state.db(): the AppState *trait*
-                        // is not in scope in this module and the generated
-                        // struct has no inherent db(). The private field is
-                        // visible from this child module.
-                        if let Err(err) = cja::server::session::prune(
-                            &state.db,
-                            Duration::from_secs(30 * 24 * 3600),
-                        )
-                        .await
-                        {
-                            tracing::error!("prune-sessions failed: {err:#}");
-                        }
-                        Ok::<(), std::convert::Infallible>(())
-                    })
-                },
-            )?;
+        registry.register_with_cron(
+            "prune-sessions",
+            Some("Delete sessions idle for 30+ days"),
+            "0 0 4 * * * *", // 7-field cja cron: sec min hour dom mon dow year
+            |state, _| {
+                Box::pin(async move {
+                    // Field access, not state.db(): the AppState *trait*
+                    // is not in scope in this module and the generated
+                    // struct has no inherent db(). The private field is
+                    // visible from this child module.
+                    if let Err(err) =
+                        cja::server::session::prune(&state.db, Duration::from_hours(30 * 24)).await
+                    {
+                        tracing::error!("prune-sessions failed: {err:#}");
+                    }
+                    Ok::<(), std::convert::Infallible>(())
+                })
+            },
+        )?;
 
 "#
         .to_string()
@@ -1542,6 +1991,13 @@ fn generate_main_rs(
 #[cfg(test)]
 mod tests {
 
+    use super::{
+        BuildScriptMode, DENY_TOML, DepPin, SQLX_TOML, TEMPLATE_RUST_CHANNEL, build_cli,
+        generate_cargo_toml, generate_ci_yml, generate_dockerfile, generate_fly_toml,
+        generate_main_rs, generate_rust_toolchain_toml, github_slug, is_usable_git_sha,
+        resolve_dep_pin, rev_failure_hint, workflow_ref,
+    };
+
     #[test]
     fn kept_build_script_wiring() {
         let main_rs = generate_main_rs(false, false, false, BuildScriptMode::Kept);
@@ -1554,11 +2010,6 @@ mod tests {
         assert!(main_rs.contains("resolve_git_sha()\n    }"));
         assert!(!main_rs.contains("@@SHA_"));
     }
-
-    use super::{
-        BuildScriptMode, DepPin, build_cli, generate_cargo_toml, generate_main_rs,
-        is_usable_git_sha, resolve_dep_pin, rev_failure_hint,
-    };
 
     #[test]
     fn generated_boot_path_uses_cja_migrations() {
@@ -1641,7 +2092,7 @@ mod tests {
             .find("supervisor.spawn_cron(|| cron::worker(app_state.clone()))?;")
             .unwrap();
         let run = closure.find("supervisor.run().await").unwrap();
-        assert!(spawn_server < spawn_jobs && spawn_jobs < spawn_cron && spawn_cron < run);
+        assert!(spawn_server < spawn_cron && spawn_cron < spawn_jobs && spawn_jobs < run);
         for gone in [
             "telemetry_handle",
             "application tasks failed",
@@ -1773,5 +2224,149 @@ mod tests {
                 "{sub}"
             );
         }
+    }
+
+    #[test]
+    fn fallible_cron_builds_before_jobs_spawn() {
+        for no_sessions in [false, true] {
+            let main_rs = generate_main_rs(false, false, no_sessions, BuildScriptMode::Generated);
+            let (_, closure) = main_rs.split_once("|mut supervisor|").unwrap();
+            let cron = closure
+                .find("supervisor.spawn_cron(")
+                .expect("cron required");
+            let jobs = closure
+                .find("supervisor.spawn_jobs(")
+                .expect("jobs required");
+            assert!(cron < jobs);
+        }
+        for no_cron in [false, true] {
+            for no_jobs in [false, true] {
+                for no_sessions in [false, true] {
+                    if !no_cron && !no_jobs {
+                        continue;
+                    }
+                    let main_rs =
+                        generate_main_rs(no_cron, no_jobs, no_sessions, BuildScriptMode::Generated);
+                    assert!(!main_rs.contains("supervisor.spawn_cron("));
+                    assert_eq!(main_rs.contains("supervisor.spawn_jobs("), !no_jobs);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn templates_pin_the_workspace_toolchain() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../rust-toolchain.toml");
+        let raw = std::fs::read_to_string(path).unwrap();
+        let table: toml::Table = raw.parse().unwrap();
+        let channel = table["toolchain"]["channel"].as_str().unwrap();
+        assert_eq!(channel, TEMPLATE_RUST_CHANNEL);
+        assert!(generate_rust_toolchain_toml().contains(&format!("channel = \"{channel}\"")));
+        assert!(generate_dockerfile("myapp").contains(&format!("rust-{channel}-bookworm")));
+    }
+
+    #[test]
+    fn github_slug_derivation() {
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(github_slug(None), s("coreyja/cja"));
+        assert_eq!(
+            github_slug(Some(&"https://github.com/coreyja/cja".to_string())),
+            s("coreyja/cja")
+        );
+        assert_eq!(
+            github_slug(Some(&"https://github.com/coreyja/cja.git".to_string())),
+            s("coreyja/cja")
+        );
+        assert_eq!(
+            github_slug(Some(&"git@github.com:coreyja/cja.git".to_string())),
+            None
+        );
+        assert_eq!(
+            github_slug(Some(&"https://gitlab.com/coreyja/cja".to_string())),
+            None
+        );
+    }
+
+    #[test]
+    fn generated_ci_yml_calls_every_reusable_workflow() {
+        let sha = "acc382c234cbb5e9f8125e065b8fb9f23c6ad6cd";
+        for (pin, expected) in [
+            (DepPin::Rev(sha), sha),
+            (DepPin::Branch("feature/ci"), "feature/ci"),
+            (DepPin::MainFallback, "main"),
+        ] {
+            let yml = generate_ci_yml("coreyja/cja", workflow_ref(&pin), "myapp_test");
+            let doc: serde_yaml::Value = serde_yaml::from_str(&yml).unwrap();
+            for (job, file) in [
+                ("fmt", "rust-fmt.yml"),
+                ("clippy", "rust-clippy.yml"),
+                ("test", "rust-test-pg.yml"),
+                ("sqlx-check", "rust-sqlx-check.yml"),
+                ("deploy", "fly-deploy.yml"),
+            ] {
+                assert_eq!(
+                    doc["jobs"][job]["uses"].as_str().unwrap(),
+                    format!("coreyja/cja/.github/workflows/{file}@{expected}")
+                );
+            }
+            assert_eq!(doc["on"]["push"]["branches"][0].as_str(), Some("main"),);
+            assert!(yml.contains("db-name: myapp_test"));
+            assert!(yml.contains("cargo deny check bans"));
+            assert!(yml.contains("FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}"));
+            assert!(doc["jobs"]["deploy"]["secrets"].is_mapping());
+            assert!(yml.contains(
+                "enabled: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.FLY_DEPLOY_ENABLED == 'true' }}"
+            ));
+            assert!(doc["jobs"]["deploy"].get("if").is_none());
+        }
+    }
+
+    #[test]
+    fn workflow_ref_quotes_embedded_apostrophes() {
+        let yml = generate_ci_yml("coreyja/cja", "it's", "db");
+        let doc: serde_yaml::Value = serde_yaml::from_str(&yml).unwrap();
+        assert_eq!(
+            doc["jobs"]["fmt"]["uses"].as_str().unwrap(),
+            "coreyja/cja/.github/workflows/rust-fmt.yml@it's"
+        );
+    }
+
+    #[test]
+    fn fly_toml_scales_to_zero_only_without_jobs_and_cron() {
+        let svc = |t: &str| {
+            let table: toml::Table = t.parse().unwrap();
+            table["http_service"].clone()
+        };
+        let on = generate_fly_toml("myapp", true);
+        assert!(on.contains("auto_stop_machines = \"off\""));
+        assert!(on.contains("min_machines_running = 1"));
+        assert_eq!(svc(&on)["auto_stop_machines"].as_str(), Some("off"));
+        assert_eq!(svc(&on)["min_machines_running"].as_integer(), Some(1));
+        let off = generate_fly_toml("myapp", false);
+        assert!(off.contains("auto_stop_machines = \"stop\""));
+        assert!(off.contains("min_machines_running = 0"));
+        assert_eq!(svc(&off)["auto_stop_machines"].as_str(), Some("stop"));
+        assert_eq!(svc(&off)["min_machines_running"].as_integer(), Some(0));
+        for t in [on, off] {
+            assert!(t.contains("app = \"myapp\""));
+            assert!(t.contains("path = \"/health\""));
+        }
+    }
+
+    #[test]
+    fn generated_sqlx_toml_carries_array_overrides() {
+        assert!(SQLX_TOML.contains("'TIMESTAMPTZ[]' = \"Vec<cja::jiff_sqlx::Timestamp>\""));
+        assert!(SQLX_TOML.contains("'DATE[]' = \"Vec<cja::jiff_sqlx::Date>\""));
+        SQLX_TOML.parse::<toml::Table>().unwrap();
+        DENY_TOML.parse::<toml::Table>().unwrap();
+    }
+
+    #[test]
+    fn cargo_toml_carries_workspace_lints() {
+        let toml = generate_cargo_toml("myapp", None, &DepPin::Branch("main"), false, false, false);
+        assert!(toml.contains("pedantic = { level = \"deny\", priority = -1 }"));
+        assert!(toml.contains("unsafe_code = \"forbid\""));
+        let table: toml::Table = toml.parse().unwrap();
+        assert!(table["lints"]["clippy"].is_table());
     }
 }
