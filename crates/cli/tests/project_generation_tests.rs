@@ -303,7 +303,8 @@ edition = "2021"
     temp.child("src/main.rs").write_str("fn main() {}").unwrap();
 
     let mut cmd = Command::cargo_bin("cja").unwrap();
-    cmd.arg("init")
+    cmd.args(["init", "--branch", "main"])
+        .timeout(std::time::Duration::from_mins(5))
         .current_dir(&temp)
         .assert()
         .success()
@@ -313,7 +314,7 @@ edition = "2021"
     temp.child("src/bin").assert(predicate::path::is_dir());
 
     // Check that binary file was created with default name
-    temp.child("src/bin/test-existing-project.rs")
+    temp.child("src/bin/test-existing-project-cja.rs")
         .assert(predicate::path::exists());
 
     // Check that migrations directory was created

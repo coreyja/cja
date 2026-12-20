@@ -1,15 +1,16 @@
 use assert_cmd::Command;
 use assert_fs::prelude::*;
 use predicates::prelude::*;
+use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-/// How long a full `cja init` may take: the cja `cargo add` clones the git
-/// repository (there is no usable crates.io release).
 /// A known-pushed cja commit, used as the build-SHA override for rev pinning.
 const PUSHED_SHA: &str = "acc382c234cbb5e9f8125e065b8fb9f23c6ad6cd";
 
+/// How long a full `cja init` may take: the cja `cargo add` clones the git
+/// repository (there is no usable crates.io release).
 const INIT_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// The new scaffold contract: `migrations/` holds the app's own migrations
@@ -55,18 +56,26 @@ edition = "2021"
 
     // Run init command
     let mut cmd = Command::cargo_bin("cja").unwrap();
-    cmd.arg("init")
+    let result = cmd
+        .arg("init")
         .env("CJA_CLI_BUILD_SHA_OVERRIDE", PUSHED_SHA)
         .current_dir(&temp)
         .timeout(INIT_TIMEOUT)
         .assert()
-        .success()
+        .success();
+    assert_layout(temp.path(), "src/main.rs", "src/bin/test-project-cja.rs");
+    result
+        .stdout(predicate::str::contains(
+            "creating the CJA binary as 'test-project-cja'",
+        ))
         .stdout(predicate::str::contains("Successfully initialized CJA"))
-        .stdout(predicate::str::contains("cargo run --bin test-project"));
+        .stdout(predicate::str::contains(
+            "cargo run --bin test-project-cja\n",
+        ));
 
     // Verify directory structure
     temp.child("src/bin").assert(predicate::path::is_dir());
-    temp.child("src/bin/test-project.rs")
+    temp.child("src/bin/test-project-cja.rs")
         .assert(predicate::path::exists());
     temp.child("migrations").assert(predicate::path::is_dir());
     temp.child("build.rs").assert(predicate::path::exists());
@@ -78,12 +87,13 @@ edition = "2021"
     // Verify Cargo.toml was updated with [[bin]] section
     let cargo_content = fs::read_to_string(temp.child("Cargo.toml").path()).unwrap();
     assert!(cargo_content.contains("[[bin]]"));
-    assert!(cargo_content.contains("name = \"test-project\""));
-    assert!(cargo_content.contains("path = \"src/bin/test-project.rs\""));
+    assert!(cargo_content.contains("name = \"test-project-cja\""));
+    assert!(cargo_content.contains("path = \"src/bin/test-project-cja.rs\""));
 
     // The default cja dependency is a git one on the canonical repo, pinned
     // to the CLI's build SHA (overridden above to a known-pushed commit) —
-    // exactly the line `cargo add cja --git ... --rev <sha>` writes (there is no usable crates.io release). The version cargo add
+    // exactly the line `cargo add cja --git ... --rev <sha>` writes
+    // (there is no usable crates.io release). The version cargo add
     // appends comes from the remote manifest over the network, so don't pin
     // it here — the first release-please bump would turn that red.
     let cja_line = cargo_content
@@ -132,7 +142,9 @@ edition = "2021"
         .current_dir(&temp)
         .timeout(INIT_TIMEOUT)
         .assert()
-        .success();
+        .success()
+        .stdout(predicate::str::contains("cargo run --bin test-project-cja"));
+    assert!(temp.child("src/bin/test-project-cja.rs").exists());
 
     let cargo_content = fs::read_to_string(temp.child("Cargo.toml").path()).unwrap();
     for prefix in ["cja = ", "cja-build = "] {
@@ -247,7 +259,8 @@ edition = "2021"
     assert_migrations_hold_only_gitkeep(temp.child("migrations").path());
 
     // Verify binary doesn't contain jobs code
-    let binary_content = fs::read_to_string(temp.child("src/bin/test-project.rs").path()).unwrap();
+    let binary_content =
+        fs::read_to_string(temp.child("src/bin/test-project-cja.rs").path()).unwrap();
     assert!(!binary_content.contains("mod jobs"));
     assert!(!binary_content.contains("impl_job_registry!"));
 }
@@ -281,7 +294,8 @@ edition = "2021"
     assert_migrations_hold_only_gitkeep(temp.child("migrations").path());
 
     // Verify binary doesn't contain cron code
-    let binary_content = fs::read_to_string(temp.child("src/bin/test-project.rs").path()).unwrap();
+    let binary_content =
+        fs::read_to_string(temp.child("src/bin/test-project-cja.rs").path()).unwrap();
     assert!(!binary_content.contains("mod cron"));
     assert!(!binary_content.contains("CronRegistry"));
 }
@@ -315,7 +329,8 @@ edition = "2021"
     assert_migrations_hold_only_gitkeep(temp.child("migrations").path());
 
     // Verify binary doesn't contain session code
-    let binary_content = fs::read_to_string(temp.child("src/bin/test-project.rs").path()).unwrap();
+    let binary_content =
+        fs::read_to_string(temp.child("src/bin/test-project-cja.rs").path()).unwrap();
     assert!(!binary_content.contains("impl AppSession"));
     assert!(!binary_content.contains("struct SiteSession"));
 }
@@ -497,7 +512,7 @@ edition = "2021"
         .success();
 
     // Verify files were created in the member directory
-    temp.child("my-app/src/bin/my-app.rs")
+    temp.child("my-app/src/bin/my-app-cja.rs")
         .assert(predicate::path::exists());
     temp.child("my-app/migrations")
         .assert(predicate::path::is_dir());
@@ -689,8 +704,8 @@ test-case = "3.0"
 
     // Verify new bin section is added
     assert!(cargo_content.contains("[[bin]]"));
-    assert!(cargo_content.contains("name = \"test-project\""));
-    assert!(cargo_content.contains("path = \"src/bin/test-project.rs\""));
+    assert!(cargo_content.contains("name = \"test-project-cja\""));
+    assert!(cargo_content.contains("path = \"src/bin/test-project-cja.rs\""));
 }
 
 #[test]
@@ -715,11 +730,147 @@ path = "src/bin/old-binary.rs"
     temp.child("src/main.rs").write_str("fn main() {}").unwrap();
 
     let mut cmd = Command::cargo_bin("cja").unwrap();
-    cmd.args(["init", "--branch", "main"])
+    cmd.args(["init", "--branch", "main", "--bin-name", "test-project"])
         .current_dir(&temp)
+        .timeout(INIT_TIMEOUT)
         .assert()
         .failure()
         .stderr(predicate::str::contains(
             "A binary named 'test-project' already exists in Cargo.toml",
         ));
+}
+
+fn cargo_metadata_bins(dir: &Path) -> Vec<(String, String)> {
+    let output = std::process::Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(dir)
+        .env("CARGO_TERM_COLOR", "never")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut bins: Vec<_> = value["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|p| p["targets"].as_array().unwrap())
+        .filter(|t| t["kind"].as_array().unwrap().iter().any(|k| k == "bin"))
+        .map(|t| {
+            (
+                t["name"].as_str().unwrap().to_owned(),
+                t["src_path"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    bins.sort();
+    bins
+}
+
+fn assert_layout(dir: &Path, original: &str, generated: &str) {
+    let bins = cargo_metadata_bins(dir);
+    for (name, path) in [("test-project", original), ("test-project-cja", generated)] {
+        assert!(
+            bins.iter().any(|(n, p)| n == name && p.ends_with(path)),
+            "missing {name} at {path}: {bins:?}"
+        );
+    }
+}
+
+fn fixture(path: &str, declared: bool) -> assert_fs::TempDir {
+    let dir = assert_fs::TempDir::new().unwrap();
+    let mut manifest = String::from(
+        "[package]\nname = \"test-project\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    if declared {
+        write!(
+            manifest,
+            "[[bin]]\nname = \"test-project\"\npath = \"{path}\"\n"
+        )
+        .unwrap();
+    }
+    dir.child("Cargo.toml").write_str(&manifest).unwrap();
+    dir.child(path).write_str("fn main() {}").unwrap();
+    dir
+}
+
+fn init(dir: &Path) -> Command {
+    let mut cmd = Command::cargo_bin("cja").unwrap();
+    cmd.args(["init", "--branch", "main"])
+        .current_dir(dir)
+        .timeout(INIT_TIMEOUT);
+    cmd
+}
+
+#[test]
+fn test_init_refuses_bin_name_owned_by_src_main_rs() {
+    let dir = fixture("src/main.rs", false);
+    init(dir.path())
+        .args(["--bin-name", "test-project"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("src/main.rs"))
+        .stderr(predicate::str::contains(
+            "Pass --bin-name with a different name",
+        ));
+    assert!(!dir.child("src/bin").exists());
+}
+
+fn check_declared(path: &str) {
+    let dir = fixture(path, true);
+    assert_eq!(dir.child("src/main.rs").exists(), path == "src/main.rs");
+    init(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "creating the CJA binary as 'test-project-cja'",
+        ));
+    assert_eq!(fs::read(dir.child(path).path()).unwrap(), b"fn main() {}");
+    assert!(dir.child("src/bin/test-project-cja.rs").exists());
+    let manifest = fs::read_to_string(dir.child("Cargo.toml").path()).unwrap();
+    for name in ["test-project", "test-project-cja"] {
+        assert!(manifest.contains(&format!("name = \"{name}\"")));
+    }
+    assert_layout(dir.path(), path, "src/bin/test-project-cja.rs");
+}
+
+#[test]
+fn test_init_derives_cja_name_when_manifest_declares_package_bin() {
+    check_declared("src/main.rs");
+}
+#[test]
+fn test_init_derives_cja_name_for_declared_bin_without_main() {
+    check_declared("src/old.rs");
+}
+
+#[test]
+fn test_init_refuses_directory_bin_collision() {
+    let entry = "src/bin/test-project-cja/main.rs";
+    for explicit in [false, true] {
+        let dir = fixture("src/main.rs", false);
+        dir.child(entry)
+            .write_str("fn main() { println!(\"original\"); }")
+            .unwrap();
+        let snapshot =
+            || ["Cargo.toml", "src/main.rs", entry].map(|p| fs::read(dir.child(p).path()).unwrap());
+        let before = snapshot();
+        let bins = cargo_metadata_bins(dir.path());
+        assert_layout(dir.path(), "src/main.rs", entry);
+        let mut cmd = init(dir.path());
+        if explicit {
+            cmd.args(["--bin-name", "test-project-cja"]);
+        }
+        cmd.assert()
+            .failure()
+            .stderr(predicate::str::contains(entry))
+            .stderr(predicate::str::contains("--bin-name with a different name"));
+        assert_eq!(snapshot(), before);
+        assert_eq!(cargo_metadata_bins(dir.path()), bins);
+        for path in ["src/bin/test-project-cja.rs", "migrations", "build.rs"] {
+            assert!(!dir.child(path).exists());
+        }
+    }
 }
