@@ -1,0 +1,52 @@
+name: Fly Deploy
+
+on:
+  workflow_call:
+    inputs:
+      enabled:
+        description: When false the deploy is skipped (the inner job reports "skipped", which rulesets accept)
+        required: false
+        type: boolean
+        default: false
+    # Declared explicitly rather than relying on `secrets: inherit`:
+    # `inherit` only crosses to callers in the same organization or
+    # enterprise, and coreyja/cja is a user account. Outside-owner callers
+    # (coreyja-studio/*, any public scaffold user) must map this secret by
+    # name or it silently resolves to an empty string.
+    secrets:
+      FLY_API_TOKEN:
+        description: Fly API token used by flyctl deploy
+        required: true
+
+jobs:
+  deploy:
+    name: Deploy to Fly.io
+    runs-on: ubuntu-latest
+    # Inner-job gate, deliberately NOT an if: on the caller job: a skipped
+    # workflow_call caller never materializes its inner jobs, so a
+    # ruleset-required check named after this job goes *missing* and PRs sit
+    # BLOCKED with all-green checks (mull #880). An inner if: reports
+    # "skipped" and rulesets accept it (mull #1027, verified).
+    if: ${{ inputs.enabled }}
+    timeout-minutes: 30
+    # Serialize deploys: two merges close together each run `flyctl deploy`
+    # concurrently and whichever finishes last wins regardless of commit
+    # order (eyes #71 overwrote #70). Protect the active run. github.workflow
+    # is the caller's workflow name, so the group is per caller workflow name within this repo.
+    concurrency:
+      group: deploy-${{ github.workflow }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install flyctl
+        uses: superfly/flyctl-actions/setup-flyctl@master
+
+      # --ha=false keeps initial resource use low. Current schedulers
+      # coordinate via Postgres. Mixed-version rollouts can double-fire.
+      # GIT_SHA is the only SHA source: .dockerignore excludes .git.
+      - name: Deploy
+        run: flyctl deploy --remote-only --ha=false --build-arg GIT_SHA=${{ github.sha }}
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}

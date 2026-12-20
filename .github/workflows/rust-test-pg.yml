@@ -1,0 +1,73 @@
+name: Rust Test (Postgres)
+
+on:
+  workflow_call:
+    inputs:
+      db-name:
+        description: Database name for the Postgres service
+        required: false
+        type: string
+        default: test_db
+      postgres-version:
+        description: Postgres image tag for the service container
+        required: false
+        type: string
+        default: "16"
+      extra-setup:
+        description: Shell script run after checkout and Rust install, before tests
+        required: false
+        type: string
+        default: ""
+      runner:
+        description: Runner label for the test job
+        required: false
+        type: string
+        default: ubuntu-latest
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    name: Test
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:${{ inputs.postgres-version }}
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ${{ inputs.db-name }}
+        # tmpfs data dir: #[sqlx::test] suites are fsync-bound, not
+        # CPU-bound (measured 202s -> 58s on mull). Ephemeral runner,
+        # throwaway DBs — data loss is fine here.
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+          --tmpfs /var/lib/postgresql/data
+        ports:
+          - 5432:5432
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/${{ inputs.db-name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Extra setup
+        if: ${{ inputs.extra-setup != '' }}
+        shell: bash
+        run: ${{ inputs.extra-setup }}
+
+      # SQLX_OFFLINE=true + a live DATABASE_URL is the combo cja's own
+      # check-rust.yml runs: macros expand from the .sqlx cache while
+      # #[sqlx::test] creates its per-test databases at runtime.
+      - name: Run tests
+        run: cargo test --all-targets
+        env:
+          SQLX_OFFLINE: "true"

@@ -44,6 +44,7 @@ impl AppState for App {
 - **[Architecture](docs/architecture.md)** — System design, module tree, database schema, data flow
 - **[Development](docs/development.md)** — Setup, testing, hot reload, migrations
 - **[Migrations](docs/migrations.md)** — `connect_and_migrate`, the merged migrator, `cja migrate run|status`, the schema contract check, test setup, and adopting or rewriting vendored migration copies
+- **[Reusable CI workflows](docs/ci.md)** — The fmt/clippy/test/sqlx/deploy workflows apps call, what `cja new` generates, adoption for existing repos, and the Fly deploy opt-in
 - **[Conventions](docs/conventions.md)** — Error handling, tracing, clippy, naming, extensibility patterns
 
 API docs via `cargo doc`:
@@ -71,6 +72,8 @@ cja new my-project
 ```
 
 Supports `--no-jobs`, `--no-cron`, and `--no-sessions` flags.
+
+`cja new` emits a complete deployable app, not just source: a cargo-chef `Dockerfile`, `fly.toml`, `.github/workflows/ci.yml` calling cja's reusable workflows, `[lints]` in `Cargo.toml`, a pinned `rust-toolchain.toml`, `sqlx.toml`, `deny.toml`, `.mise.toml`, `.gitignore` and `.dockerignore`. `cja init` adds the same files to an existing project without overwriting any that exist. See [docs/ci.md](docs/ci.md).
 
 ## Development
 

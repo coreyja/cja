@@ -141,6 +141,7 @@ Allowed lints (from `Cargo.toml`):
 `default-features = false` to skip the asset toolchain) and read the result
 with `cja::build_info!()` in app code. Docker builds pass the SHA with
 `--build-arg GIT_SHA=...` because `.dockerignore` excludes `.git`.
+When `cja init` keeps an existing `build.rs` untouched, the generated app also falls back to `VERGEN_GIT_SHA` if that script emits only that SHA, while `cja::build_info!()` still uses `GIT_SHA` or `"unknown"`.
 
 Local refresh semantics: cargo does not rerun the build script on ordinary
 source changes, so a locally-detected SHA is frozen at first build until
