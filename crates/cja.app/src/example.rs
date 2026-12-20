@@ -507,6 +507,30 @@ mod tests {
         assert!(CJASession::load(&p, id).await.unwrap().is_none());
     }
     #[sqlx::test(migrations = false)]
+    async fn logout_with_pruned_session_writes_nothing(p: PgPool) {
+        let s = Site::new(&p, true).await;
+        let (c, id) = s.sign_in(&p, "").await;
+        let page = s.send(ACCOUNT, &c, None, &[]).await;
+        assert_eq!(page.status, 200);
+        let form = page.post_form("/example/logout");
+
+        let (_, other_id) = s.sign_in(&p, "").await;
+        assert_ne!(id, other_id);
+        let deleted = sqlx::query("DELETE FROM sessions WHERE session_id = $1")
+            .bind(id)
+            .execute(&p)
+            .await
+            .unwrap();
+        assert_eq!(deleted.rows_affected(), 1);
+        let before = rows(&p).await;
+        assert_eq!(before.len(), 1);
+
+        let r = s.send(&form.action, &c, Some(&form.body), &[]).await;
+        r.redirect(LOGIN);
+        r.unchanged(303);
+        assert_eq!(rows(&p).await, before);
+    }
+    #[sqlx::test(migrations = false)]
     async fn logout_without_cookie_writes_nothing(p: PgPool) {
         let s = Site::new(&p, true).await;
         s.start("").await;
