@@ -89,17 +89,18 @@ jobs:
       - name: Build
         run: cargo build --all-targets ${{ matrix.features-args }}
 
-      # Workspace feature unification enables cron through cja-site even in
-      # the jobs-only lane. Select cja alone to exercise both builder signatures.
-      - name: Test Eyes build metadata with and without cron
-        if: inputs.rust-version == 'stable' && matrix.features-name == 'jobs-only'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for features in jobs jobs,cron; do
-            cargo test --locked -p cja --no-default-features --features "$features" --test eyes_metadata -- --exact state_build_metadata_defaults_and_overrides 2>&1 | tee "$RUNNER_TEMP/eyes-metadata.log"
-            grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/eyes-metadata.log"
-          done
+      # Workspace feature unification means the workspace-wide steps above
+      # never compile `cja` alone with this lane's features: other members
+      # (cja-site) re-enable cron/jobs through their dependency edges, so
+      # single-feature breakage compiles green in the workspace build. Check
+      # cja in isolation with each lane's feature set (DEV-3280).
+      - name: Clippy cja in feature isolation
+        if: inputs.rust-version == 'stable'
+        run: cargo clippy -p cja --all-targets ${{ matrix.features-args }} -- -D warnings
+
+      - name: Test cja in feature isolation
+        if: inputs.rust-version == 'stable'
+        run: cargo test -p cja --all-targets ${{ matrix.features-args }}
 
       - name: Run tests
         env:
