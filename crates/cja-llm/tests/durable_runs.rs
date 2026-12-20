@@ -407,6 +407,16 @@ async fn jobs_for(db: &sqlx::PgPool, run: RunId) -> i64 {
     .expect("count jobs")
 }
 
+/// The run status commits before the handler deletes the job row. Cancelling
+/// a zero-drain worker in that gap can leave the row behind (DEV-2304).
+async fn wait_terminal_and_row_gone(db: &sqlx::PgPool, run: RunId, status: RunStatus) {
+    wait_until(|| async {
+        let current = status_of(db, run).await;
+        (current == status && jobs_for(db, run).await == 0).then_some(())
+    })
+    .await;
+}
+
 /// Number of UNLOCKED `AdvanceRunJob` rows for the run — the dedup
 /// invariant's observable (the executing row is locked by cja and
 /// excluded; steady state is at most one unlocked carrier).
@@ -961,11 +971,7 @@ async fn model_content_nul_fails_the_run_unstorable() {
         .expect("start");
 
     let (worker, token) = spawn_worker(&env.state, Duration::from_millis(10)).await;
-    wait_until(|| async {
-        let status = status_of(&env.db, run).await;
-        (status == RunStatus::Failed).then_some(status)
-    })
-    .await;
+    wait_terminal_and_row_gone(&env.db, run, RunStatus::Failed).await;
     token.cancel();
     tokio::time::timeout(Duration::from_secs(10), async {
         let _ = worker.await;
@@ -1030,11 +1036,7 @@ async fn ask_suspends_and_answer_resumes_as_tool_result() {
     // Drive via a real job worker so the job row's lifecycle is real: only
     // this path can honestly assert a waiting run holds no worker and no job.
     let (worker, token) = spawn_worker(&env.state, Duration::from_millis(10)).await;
-    wait_until(|| async {
-        let status = status_of(&env.db, run).await;
-        (status == RunStatus::Waiting).then_some(status)
-    })
-    .await;
+    wait_terminal_and_row_gone(&env.db, run, RunStatus::Waiting).await;
     token.cancel();
     tokio::time::timeout(Duration::from_secs(10), async {
         let _ = worker.await;
@@ -1371,11 +1373,7 @@ async fn cancel_during_in_flight_ask_reply_cancels_the_run() {
     durable::cancel(&env.state, run)
         .await
         .expect("cancel while the ask reply is in flight returns Ok");
-    wait_until(|| async {
-        let status = status_of(&env.db, run).await;
-        (status == RunStatus::Cancelled).then_some(status)
-    })
-    .await;
+    wait_terminal_and_row_gone(&env.db, run, RunStatus::Cancelled).await;
     token.cancel();
     tokio::time::timeout(Duration::from_secs(10), async {
         let _ = worker.await;
@@ -1563,11 +1561,7 @@ async fn gateway_timeout_fails_the_run_without_retry() {
         .expect("start");
 
     let (worker, token) = spawn_worker(&env.state, Duration::from_millis(10)).await;
-    wait_until(|| async {
-        let status = status_of(&env.db, run).await;
-        (status == RunStatus::Failed).then_some(status)
-    })
-    .await;
+    wait_terminal_and_row_gone(&env.db, run, RunStatus::Failed).await;
     token.cancel();
     tokio::time::timeout(Duration::from_secs(10), async {
         let _ = worker.await;
@@ -1934,7 +1928,7 @@ async fn progress_separated_errors_requeue_on_a_fresh_job_row() {
     // shutdown_drain_timeout is ZERO, so a cancel landing between the
     // terminal commit and the handler's row DELETE would leave the row
     // behind (the known DEV-2304 flake shape) and fail the final count.
-    wait_until(|| async { (jobs_for(&env.db, run).await == 0).then_some(()) }).await;
+    wait_terminal_and_row_gone(&env.db, run, RunStatus::Succeeded).await;
     token.cancel();
     tokio::time::timeout(Duration::from_secs(10), async {
         let _ = worker.await;
@@ -2482,11 +2476,7 @@ async fn multiple_asks_suspend_sequentially() {
     durable::answer(&env.state, run, "second answer")
         .await
         .expect("answer second");
-    wait_until(|| async {
-        let status = status_of(&env.db, run).await;
-        (status == RunStatus::Succeeded).then_some(status)
-    })
-    .await;
+    wait_terminal_and_row_gone(&env.db, run, RunStatus::Succeeded).await;
     token.cancel();
     tokio::time::timeout(Duration::from_secs(10), async {
         let _ = worker.await;
