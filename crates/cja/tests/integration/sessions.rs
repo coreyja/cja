@@ -810,3 +810,813 @@ mod transitions {
         assert_eq!(x.or(y), Some(message()));
     }
 }
+
+// ---- DEV-2274: cross-site cookieless POST guard ----
+
+/// Encrypt an arbitrary plaintext exactly as the server writes the session
+/// cookie (used for decryptable-but-not-a-UUID cookies).
+fn mint_plaintext_cookie(plaintext: &str, key: &cja::server::cookies::CookieKey) -> String {
+    let key = key.0.clone();
+    let mut jar = tower_cookies::cookie::CookieJar::new();
+    jar.private_mut(&key)
+        .add(tower_cookies::cookie::Cookie::new(
+            SESSION_COOKIE_NAME,
+            plaintext.to_owned(),
+        ));
+    jar.get(SESSION_COOKIE_NAME).unwrap().to_string()
+}
+
+mod cross_site_guard {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    // Test-only routes at the two original paths; never production routes.
+    async fn logout_handler(Session(_session): Session<TestSession>) -> &'static str {
+        "ok"
+    }
+    async fn discoverable_handler(Session(_session): Session<TestSession>) -> &'static str {
+        "ok"
+    }
+    // `Session` runs first, then `Json` fails -> 400 pre-fix.
+    async fn json_handler(
+        _session: Session<TestSession>,
+        _json: axum::Json<serde_json::Value>,
+    ) -> &'static str {
+        "ok"
+    }
+    async fn bodyless_handler(Session(_session): Session<TestSession>) -> &'static str {
+        "ok"
+    }
+    async fn both_methods_handler(Session(_session): Session<TestSession>) -> &'static str {
+        "ok"
+    }
+
+    fn guard_router(state: CookieProbeState) -> axum::Router {
+        axum::Router::new()
+            .route("/auth/logout", axum::routing::post(logout_handler))
+            .route(
+                "/auth/discoverable/start",
+                axum::routing::post(discoverable_handler),
+            )
+            .route("/json", axum::routing::post(json_handler))
+            .route("/bodyless", axum::routing::post(bodyless_handler))
+            .route(
+                "/both",
+                axum::routing::get(both_methods_handler).put(both_methods_handler),
+            )
+            .layer(tower_cookies::CookieManagerLayer::new())
+            .with_state(state)
+    }
+
+    async fn setup() -> (CookieProbeState, cja::testing::test_db::TestDatabaseGuard) {
+        let (db, guard) = crate::common::db::setup_test_db().await.unwrap();
+        (
+            CookieProbeState {
+                db,
+                cookie_key: cja::server::cookies::CookieKey::generate(),
+            },
+            guard,
+        )
+    }
+
+    struct Outcome {
+        status: u16,
+        set_cookie: Option<String>,
+        rows_delta: i64,
+    }
+
+    impl Outcome {
+        fn report(&self) -> String {
+            format!(
+                "status={} set_cookie={:?} rows_delta={:+}",
+                self.status, self.set_cookie, self.rows_delta
+            )
+        }
+        fn assert_blocked(&self) {
+            assert!(
+                self.status == 403 && self.set_cookie.is_none() && self.rows_delta == 0,
+                "expected blocked (403, no set-cookie, +0 rows):\n  {}",
+                self.report()
+            );
+        }
+        fn assert_minted(&self) {
+            assert!(
+                self.status == 200
+                    && self
+                        .set_cookie
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("__Host-session_id="))
+                    && self.rows_delta == 1,
+                "expected minted (200, session set-cookie, +1 row):\n  {}",
+                self.report()
+            );
+        }
+    }
+
+    async fn row_count(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM sessions")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn send(
+        state: &CookieProbeState,
+        method: &str,
+        path: &str,
+        fetch_site: Option<&str>,
+        cookie: Option<&str>,
+        json_body: Option<&str>,
+    ) -> Outcome {
+        let before = row_count(&state.db).await;
+        let mut req = http::Request::builder().method(method).uri(path);
+        if let Some(site) = fetch_site {
+            req = req.header("sec-fetch-site", site);
+        }
+        if let Some(c) = cookie {
+            req = req.header(http::header::COOKIE, c);
+        }
+        let body = match json_body {
+            Some(b) => {
+                req = req.header(http::header::CONTENT_TYPE, "application/json");
+                axum::body::Body::from(b.to_owned())
+            }
+            None => axum::body::Body::empty(),
+        };
+        let response = guard_router(state.clone())
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+        let after = row_count(&state.db).await;
+        Outcome {
+            status: response.status().as_u16(),
+            set_cookie: response
+                .headers()
+                .get(http::header::SET_COOKIE)
+                .map(|v| v.to_str().unwrap().to_owned()),
+            rows_delta: after - before,
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_site_cookieless_post_logout_is_rejected() {
+        let (state, _guard) = setup().await;
+        send(
+            &state,
+            "POST",
+            "/auth/logout",
+            Some("cross-site"),
+            None,
+            None,
+        )
+        .await
+        .assert_blocked();
+    }
+
+    #[tokio::test]
+    async fn cross_site_cookieless_post_discoverable_start_is_rejected() {
+        let (state, _guard) = setup().await;
+        send(
+            &state,
+            "POST",
+            "/auth/discoverable/start",
+            Some("cross-site"),
+            None,
+            None,
+        )
+        .await
+        .assert_blocked();
+    }
+
+    #[tokio::test]
+    async fn cross_site_cookieless_post_with_downstream_rejection_mints_nothing() {
+        let (state, _guard) = setup().await;
+        // Malformed JSON: pre-fix, Session mints first and Json then 400s.
+        send(&state, "POST", "/json", Some("cross-site"), None, Some("{"))
+            .await
+            .assert_blocked();
+    }
+
+    #[tokio::test]
+    async fn cross_site_cookieless_post_bodyless_handler_is_rejected() {
+        let (state, _guard) = setup().await;
+        send(&state, "POST", "/bodyless", Some("cross-site"), None, None)
+            .await
+            .assert_blocked();
+    }
+
+    #[tokio::test]
+    async fn cross_site_get_is_served() {
+        let (state, _guard) = setup().await;
+        send(&state, "GET", "/both", Some("cross-site"), None, None)
+            .await
+            .assert_minted();
+    }
+
+    #[tokio::test]
+    async fn cross_site_head_is_served() {
+        let (state, _guard) = setup().await;
+        send(&state, "HEAD", "/both", Some("cross-site"), None, None)
+            .await
+            .assert_minted();
+    }
+
+    #[tokio::test]
+    async fn cross_site_put_is_blocked() {
+        let (state, _guard) = setup().await;
+        send(&state, "PUT", "/both", Some("cross-site"), None, None)
+            .await
+            .assert_blocked();
+    }
+
+    #[tokio::test]
+    async fn same_site_cookieless_post_mints_as_today() {
+        let (state, _guard) = setup().await;
+        send(
+            &state,
+            "POST",
+            "/auth/logout",
+            Some("same-site"),
+            None,
+            None,
+        )
+        .await
+        .assert_minted();
+    }
+
+    #[tokio::test]
+    async fn same_origin_cookieless_post_mints_as_today() {
+        let (state, _guard) = setup().await;
+        send(
+            &state,
+            "POST",
+            "/auth/logout",
+            Some("same-origin"),
+            None,
+            None,
+        )
+        .await
+        .assert_minted();
+    }
+
+    #[tokio::test]
+    async fn missing_fetch_site_mints_as_today() {
+        let (state, _guard) = setup().await;
+        send(&state, "POST", "/auth/logout", None, None, None)
+            .await
+            .assert_minted();
+    }
+
+    #[tokio::test]
+    async fn sec_fetch_site_none_is_served() {
+        let (state, _guard) = setup().await;
+        send(&state, "POST", "/auth/logout", Some("none"), None, None)
+            .await
+            .assert_minted();
+    }
+
+    #[tokio::test]
+    async fn cross_site_padded_fetch_site_is_blocked() {
+        let (state, _guard) = setup().await;
+        send(
+            &state,
+            "POST",
+            "/auth/logout",
+            Some(" cross-site "),
+            None,
+            None,
+        )
+        .await
+        .assert_blocked();
+    }
+
+    #[tokio::test]
+    async fn cross_site_case_insensitive_fetch_site_is_blocked() {
+        let (state, _guard) = setup().await;
+        send(
+            &state,
+            "POST",
+            "/auth/logout",
+            Some("Cross-Site"),
+            None,
+            None,
+        )
+        .await
+        .assert_blocked();
+    }
+
+    #[tokio::test]
+    async fn cross_site_post_with_valid_cookie_is_served() {
+        let (state, _guard) = setup().await;
+        let row = CJASession::create(&state.db).await.unwrap();
+        let cookie = mint_session_cookie(row.session_id, &state.cookie_key);
+        let out = send(
+            &state,
+            "POST",
+            "/auth/logout",
+            Some("cross-site"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert!(
+            out.status == 200 && out.set_cookie.is_none() && out.rows_delta == 0,
+            "valid cookie must be served without rewriting it:\n  {}",
+            out.report()
+        );
+        let exists: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE session_id = $1")
+            .bind(row.session_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(exists, 1, "original row must survive");
+    }
+
+    #[tokio::test]
+    async fn cross_site_post_with_undecryptable_cookie_is_blocked() {
+        let (state, _guard) = setup().await;
+        let cookie = format!("{SESSION_COOKIE_NAME}=not-valid-private-ciphertext");
+        send(
+            &state,
+            "POST",
+            "/auth/logout",
+            Some("cross-site"),
+            Some(&cookie),
+            None,
+        )
+        .await
+        .assert_blocked();
+    }
+
+    #[tokio::test]
+    async fn cross_site_post_with_decrypted_non_uuid_cookie_uses_existing_fallback() {
+        let (state, _guard) = setup().await;
+        let cookie = mint_plaintext_cookie("not-a-uuid", &state.cookie_key);
+        send(
+            &state,
+            "POST",
+            "/auth/logout",
+            Some("cross-site"),
+            Some(&cookie),
+            None,
+        )
+        .await
+        .assert_minted();
+    }
+
+    #[tokio::test]
+    async fn cross_site_post_with_stale_uuid_cookie_mints_as_today() {
+        let (state, _guard) = setup().await;
+        let stale_id = Uuid::new_v4();
+        let cookie = mint_session_cookie(stale_id, &state.cookie_key);
+        let before = row_count(&state.db).await;
+        let response = guard_router(state.clone())
+            .oneshot(
+                http::Request::builder()
+                    .method("POST")
+                    .uri("/auth/logout")
+                    .header("sec-fetch-site", "cross-site")
+                    .header(http::header::COOKIE, cookie)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let set = response.headers()[http::header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(set.starts_with("__Host-session_id="), "{set}");
+        assert_eq!(row_count(&state.db).await - before, 1);
+        let mut jar = tower_cookies::cookie::CookieJar::new();
+        jar.add_original(tower_cookies::Cookie::parse(set).unwrap());
+        let issued: Uuid = jar
+            .private(&state.cookie_key.0)
+            .get(SESSION_COOKIE_NAME)
+            .unwrap()
+            .value()
+            .parse()
+            .unwrap();
+        assert_ne!(issued, stale_id, "a fresh session id must be issued");
+    }
+}
+
+/// Real-browser reproduction of the forced sign-out (DEV-2274). Ignored: needs
+/// `agent-browser` + Chromium (with `certutil` on PATH for CA import) and two
+/// loopback TLS listeners. Never runs in CI.
+mod browser {
+    use super::*;
+    use std::{
+        process::Stdio,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    const SLUG: &str = "cja-impl-dev-2274";
+    const STEP: Duration = Duration::from_secs(30);
+
+    #[derive(Clone, Debug)]
+    struct Record {
+        path: String,
+        method: String,
+        sec_fetch_site: Option<String>,
+        had_session_cookie: bool,
+        status: u16,
+        set_cookie: bool,
+    }
+
+    #[derive(Default)]
+    struct Shared {
+        records: Mutex<Vec<Record>>,
+        marker: Mutex<Option<Uuid>>,
+        check_uuid: Mutex<Option<Uuid>>,
+    }
+
+    impl Shared {
+        fn find(&self, path: &str, method: &str) -> Option<Record> {
+            self.records
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|r| r.path == path && r.method == method)
+                .cloned()
+        }
+    }
+
+    async fn capture(
+        axum::extract::State(shared): axum::extract::State<Arc<Shared>>,
+        req: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        let path = req.uri().path().to_owned();
+        let method = req.method().to_string();
+        let sec_fetch_site = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let had_session_cookie = req
+            .headers()
+            .get_all(http::header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .any(|pair| {
+                pair.trim()
+                    .split_once('=')
+                    .is_some_and(|(name, _)| name == SESSION_COOKIE_NAME)
+            });
+        let response = next.run(req).await;
+        let set_cookie = response
+            .headers()
+            .get_all(http::header::SET_COOKIE)
+            .iter()
+            .any(|v| {
+                v.to_str()
+                    .is_ok_and(|v| v.starts_with("__Host-session_id="))
+            });
+        shared.records.lock().unwrap().push(Record {
+            path,
+            method,
+            sec_fetch_site,
+            had_session_cookie,
+            status: response.status().as_u16(),
+            set_cookie,
+        });
+        response
+    }
+
+    async fn start(
+        axum::Extension(shared): axum::Extension<Arc<Shared>>,
+        Session(session): Session<TestSession>,
+    ) -> axum::response::Html<String> {
+        let id = session.inner().session_id;
+        shared.marker.lock().unwrap().get_or_insert(id);
+        axum::response::Html("<p>session started</p>".to_owned())
+    }
+
+    async fn check(
+        axum::Extension(shared): axum::Extension<Arc<Shared>>,
+        Session(session): Session<TestSession>,
+    ) -> axum::response::Html<String> {
+        let id = session.inner().session_id;
+        *shared.check_uuid.lock().unwrap() = Some(id);
+        let marker = *shared.marker.lock().unwrap();
+        axum::response::Html(if marker == Some(id) {
+            "<p>SAME AS ORIGINAL</p>".to_owned()
+        } else {
+            "<p>DIFFERENT SESSION</p>".to_owned()
+        })
+    }
+
+    async fn logout(Session(_session): Session<TestSession>) -> &'static str {
+        "logged out"
+    }
+
+    fn tls_acceptor(
+        ca: &(rcgen::CertificateParams, rcgen::KeyPair, rcgen::Certificate),
+    ) -> tokio_rustls::TlsAcceptor {
+        let issuer = rcgen::Issuer::from_params(&ca.0, &ca.1);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".into(), "127.0.0.2".into()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone(), ca.2.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+        )
+        .unwrap();
+        tokio_rustls::TlsAcceptor::from(Arc::new(config))
+    }
+
+    fn serve(
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+        router: axum::Router,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let router = router.clone();
+                tokio::spawn(async move {
+                    let Ok(stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let service = hyper_util::service::TowerToHyperService::new(router);
+                    let _ = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+                });
+            }
+        })
+    }
+
+    /// Run one `agent-browser` call; returns (success, stdout). Stdout may
+    /// hold a raw cookie, so callers never print it.
+    async fn ab(ca_pem: &str, args: &[&str]) -> Result<(bool, String), String> {
+        let mut cmd = tokio::process::Command::new("agent-browser");
+        cmd.args([
+            "--namespace",
+            SLUG,
+            "--session",
+            SLUG,
+            "--ca-cert",
+            ca_pem,
+            "--idle-timeout",
+            "30s",
+        ])
+        .args(args)
+        .env_remove("HTTPS_PROXY")
+        .env_remove("HTTP_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("http_proxy")
+        .env("NO_PROXY", "127.0.0.1,127.0.0.2,localhost,::1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+        let out = tokio::time::timeout(STEP, cmd.output())
+            .await
+            .map_err(|_| format!("agent-browser {:?} timed out", args.first()))?
+            .map_err(|e| format!("agent-browser {:?} failed to spawn: {e}", args.first()))?;
+        Ok((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        ))
+    }
+
+    async fn ab_ok(ca_pem: &str, args: &[&str]) -> Result<String, String> {
+        let (ok, out) = ab(ca_pem, args).await?;
+        if ok {
+            Ok(out)
+        } else {
+            // Never include stdout: `cookies get` would leak the cookie.
+            Err(format!("agent-browser {args:?} exited non-zero"))
+        }
+    }
+
+    fn find_cookie(value: &serde_json::Value) -> Option<String> {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.get("name").and_then(|n| n.as_str()) == Some(SESSION_COOKIE_NAME) {
+                    return map.get("value").and_then(|v| v.as_str()).map(str::to_owned);
+                }
+                map.values().find_map(find_cookie)
+            }
+            serde_json::Value::Array(items) => items.iter().find_map(find_cookie),
+            _ => None,
+        }
+    }
+
+    async fn session_cookie(ca_pem: &str) -> Result<String, String> {
+        let out = ab_ok(ca_pem, &["cookies", "get", "--json"]).await?;
+        let json: serde_json::Value =
+            serde_json::from_str(&out).map_err(|_| "cookies get output was not JSON".to_owned())?;
+        match find_cookie(&json) {
+            Some(c) if !c.is_empty() => Ok(c),
+            _ => Err("session cookie missing or empty in browser".to_owned()),
+        }
+    }
+
+    async fn poll<T>(mut f: impl AsyncFnMut() -> Option<T>) -> Result<T, String> {
+        let deadline = tokio::time::Instant::now() + STEP;
+        loop {
+            if let Some(v) = f().await {
+                return Ok(v);
+            }
+            if tokio::time::Instant::now() > deadline {
+                return Err("timed out polling".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    #[derive(Debug)]
+    struct Observation {
+        start_status: u16,
+        logout: Record,
+        rows_delta: i64,
+        original_row_exists: bool,
+        cookie_unchanged: bool,
+        check: Record,
+        marker_same: bool,
+    }
+
+    async fn drive(
+        ca_pem: &str,
+        shared: &Arc<Shared>,
+        pool: &PgPool,
+        victim: std::net::SocketAddr,
+        attacker: std::net::SocketAddr,
+    ) -> Result<Observation, String> {
+        let victim_url = format!("https://{victim}");
+        ab_ok(ca_pem, &["open", &format!("{victim_url}/start")]).await?;
+        ab_ok(ca_pem, &["wait", "--load", "load"]).await?;
+        let start = shared.find("/start", "GET").ok_or("no /start record")?;
+        let marker = (*shared.marker.lock().unwrap()).ok_or("no marker session recorded")?;
+        let cookie_before = session_cookie(ca_pem).await?;
+
+        let before: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
+            .fetch_one(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        ab_ok(ca_pem, &["open", &format!("https://{attacker}/")]).await?;
+        let logout = poll(async || shared.find("/auth/logout", "POST"))
+            .await
+            .map_err(|e| format!("no /auth/logout POST record: {e}"))?;
+        ab_ok(ca_pem, &["wait", "--url", "**/auth/logout"]).await?;
+        ab_ok(ca_pem, &["wait", "--load", "load"]).await?;
+        let want_url = format!("{victim_url}/auth/logout");
+        poll(async || {
+            let (ok, out) = ab(ca_pem, &["get", "url"]).await.ok()?;
+            (ok && out.trim() == want_url).then_some(())
+        })
+        .await
+        .map_err(|e| format!("browser never committed the logout URL: {e}"))?;
+
+        let cookie_after = session_cookie(ca_pem).await?;
+        let after: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
+            .fetch_one(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let exists: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE session_id = $1")
+            .bind(marker)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        ab_ok(ca_pem, &["open", &format!("{victim_url}/check")]).await?;
+        ab_ok(ca_pem, &["wait", "--load", "load"]).await?;
+        let check = shared.find("/check", "GET").ok_or("no /check record")?;
+        let check_uuid = (*shared.check_uuid.lock().unwrap()).ok_or("no /check session")?;
+
+        Ok(Observation {
+            start_status: start.status,
+            logout,
+            rows_delta: after - before,
+            original_row_exists: exists == 1,
+            cookie_unchanged: cookie_before == cookie_after,
+            check,
+            marker_same: check_uuid == marker,
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "browser test: requires agent-browser + Chromium + two loopback listeners; run explicitly"]
+    async fn browser_cross_site_cookieless_post_forced_signout() {
+        let (pool, _guard) = crate::common::db::setup_test_db().await.unwrap();
+        let state = CookieProbeState {
+            db: pool.clone(),
+            cookie_key: cja::server::cookies::CookieKey::generate(),
+        };
+        let shared = Arc::new(Shared::default());
+
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let ca_path = temp.path().join("ca.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        let ca_pem = ca_path.to_str().unwrap().to_owned();
+        let acceptor = tls_acceptor(&(ca_params, ca_key, ca_cert));
+
+        let victim_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let attacker_listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let victim = victim_listener.local_addr().unwrap();
+        let attacker = attacker_listener.local_addr().unwrap();
+
+        let victim_router = axum::Router::new()
+            .route("/start", axum::routing::get(start))
+            .route("/check", axum::routing::get(check))
+            .route("/auth/logout", axum::routing::post(logout))
+            .layer(axum::Extension(shared.clone()))
+            .layer(tower_cookies::CookieManagerLayer::new())
+            .layer(axum::middleware::from_fn_with_state(
+                shared.clone(),
+                capture,
+            ))
+            .with_state(state);
+        let attack_page = format!(
+            "<html><body><form method=\"POST\" action=\"https://{victim}/auth/logout\"></form>\
+             <script>document.forms[0].submit()</script></body></html>"
+        );
+        let attacker_router = axum::Router::new().route(
+            "/",
+            axum::routing::get(move || {
+                let page = attack_page.clone();
+                async move { axum::response::Html(page) }
+            }),
+        );
+        let servers = [
+            serve(victim_listener, acceptor.clone(), victim_router),
+            serve(attacker_listener, acceptor, attacker_router),
+        ];
+
+        let result = drive(&ca_pem, &shared, &pool, victim, attacker).await;
+        // Close the private browser before the DB guard drops, on every path.
+        let _ = ab(&ca_pem, &["close"]).await;
+        for s in servers {
+            s.abort();
+        }
+        let obs = result.unwrap_or_else(|e| panic!("browser drive failed: {e}"));
+
+        let summary = format!(
+            "BROWSER_CHECK status={} set_cookie={} rows_delta={:+} cookie={} marker={} \
+             check_session_cookie={} check_set_cookie={}",
+            obs.logout.status,
+            obs.logout.set_cookie,
+            obs.rows_delta,
+            if obs.cookie_unchanged {
+                "unchanged"
+            } else {
+                "replaced"
+            },
+            if obs.marker_same { "SAME" } else { "DIFFERENT" },
+            obs.check.had_session_cookie,
+            obs.check.set_cookie,
+        );
+        println!("{summary}");
+
+        // Invariants for both runs, asserted first.
+        assert_eq!(obs.start_status, 200, "{summary}");
+        assert_eq!(obs.logout.method, "POST", "{summary}");
+        assert_eq!(
+            obs.logout.sec_fetch_site.as_deref(),
+            Some("cross-site"),
+            "{summary}"
+        );
+        assert!(
+            !obs.logout.had_session_cookie,
+            "POST carried a cookie: {summary}"
+        );
+        assert!(obs.original_row_exists, "original row missing: {summary}");
+        assert!(obs.check.had_session_cookie, "{summary}");
+        assert!(!obs.check.set_cookie, "{summary}");
+        // The real gate: the fixed outcome.
+        assert!(
+            obs.logout.status == 403
+                && !obs.logout.set_cookie
+                && obs.rows_delta == 0
+                && obs.cookie_unchanged
+                && obs.marker_same,
+            "forced sign-out reproduced: {summary}"
+        );
+    }
+}
