@@ -713,3 +713,31 @@ fn generated_ci_matches_reusable_workflows_in_checkout() {
     check_callee_commands(&callees);
     check_postgres(&callees, &load_yaml(&workflows.join("ci.yml")));
 }
+
+#[test]
+fn reject_remote_scaffold_database() {
+    const PROBE: &str = "CJA_REMOTE_DATABASE_PROBE";
+    if std::env::var_os(PROBE).is_some() {
+        assert!(
+            std::panic::catch_unwind(scaffold_database_url).is_err(),
+            "accepted a remote database with localhost in its username"
+        );
+        println!("remote database rejected");
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "reject_remote_scaffold_database", "--nocapture"])
+        .env(PROBE, "1")
+        .env(
+            "CJA_SCAFFOLD_DATABASE_URL",
+            "postgres://localhost@db.example.invalid/scaffold_check",
+        )
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("remote database rejected"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

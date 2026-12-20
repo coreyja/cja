@@ -537,3 +537,17 @@ fn test_new_project_unsupported_github_url_skips_ci() {
     assert!(!stdout.contains("calls cja's reusable workflows"));
     assert!(!stdout.contains("FLY_DEPLOY_ENABLED"));
 }
+
+#[test]
+fn branch_text_is_never_a_template_placeholder() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    let branch = "feature/@DB@";
+    new_project(temp.path(), "app", FIXTURE_SHA, &["--branch", branch]);
+    workflow::assert_wiring(
+        &temp.path().join("app"),
+        DEFAULT_REPO,
+        "coreyja/cja",
+        "branch",
+        branch,
+    );
+}
