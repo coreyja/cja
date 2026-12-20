@@ -83,6 +83,62 @@ use std::process::Command as ProcessCommand;
 mod locked;
 mod migrate;
 
+/// The git SHA this CLI was built from (vergen).
+const BUILD_SHA: &str = env!("VERGEN_GIT_SHA");
+
+/// The build SHA, unless the test-only `CJA_CLI_BUILD_SHA_OVERRIDE` env var
+/// replaces it. Not a supported interface.
+fn effective_build_sha() -> String {
+    std::env::var("CJA_CLI_BUILD_SHA_OVERRIDE").unwrap_or_else(|_| BUILD_SHA.to_string())
+}
+
+/// A git SHA is usable only if it is exactly 40 ASCII hex chars. This
+/// rejects vergen's idempotent placeholder (`VERGEN_IDEMPOTENT_OUTPUT`),
+/// empty/missing values, and junk.
+fn is_usable_git_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// How the generated cja dependency is pinned.
+#[derive(Clone, Copy)]
+enum DepPin<'a> {
+    /// Explicit `--branch <name>`.
+    Branch(&'a str),
+    /// No explicit branch: pin both cja and cja-build to the CLI's build SHA.
+    Rev(&'a str),
+    /// No explicit branch and the CLI build has no usable SHA: unpinned fallback.
+    MainFallback,
+}
+
+fn resolve_dep_pin<'a>(branch: Option<&'a str>, build_sha: &'a str) -> DepPin<'a> {
+    match branch {
+        Some(b) => DepPin::Branch(b),
+        None if is_usable_git_sha(build_sha) => DepPin::Rev(build_sha),
+        None => DepPin::MainFallback,
+    }
+}
+
+/// The `branch = "..."` / `rev = "..."` clause of a generated dependency.
+fn pin_clause(pin: &DepPin<'_>) -> String {
+    match pin {
+        DepPin::Branch(b) => format!(r#"branch = "{b}""#),
+        DepPin::Rev(sha) => format!(r#"rev = "{sha}""#),
+        DepPin::MainFallback => r#"branch = "main""#.to_string(),
+    }
+}
+
+/// Extra hint when a rev-pinned `cargo add` fails: the rev may simply not
+/// be fetchable (unpushed local commit, stale worktree SHA, fork without it).
+fn rev_failure_hint(pin: &DepPin<'_>) -> String {
+    match pin {
+        DepPin::Rev(sha) => format!(
+            "\ncargo add failed for rev {sha}; if this CLI was built from an unpushed \
+             commit, pass --branch <name> or rebuild from a pushed commit."
+        ),
+        _ => String::new(),
+    }
+}
+
 /// Main entry point for the CJA CLI application.
 ///
 /// Sets up command-line argument parsing and routes to the appropriate subcommand handler.
@@ -155,9 +211,8 @@ fn build_cli() -> Command {
                 .arg(
                     Arg::new("branch")
                         .long("branch")
-                        .help("GitHub branch to use (defaults to main)")
-                        .value_name("BRANCH")
-                        .default_value("main"),
+                        .help("Git branch to pin the cja dependency to. Default: pin to the git revision this CLI was built from (rev); falls back to branch main if the build has no git SHA; with --github, the fork must contain that commit")
+                        .value_name("BRANCH"),
                 ),
         )
         .subcommand(
@@ -198,9 +253,8 @@ fn build_cli() -> Command {
                 .arg(
                     Arg::new("branch")
                         .long("branch")
-                        .help("GitHub branch to use (defaults to main)")
-                        .value_name("BRANCH")
-                        .default_value("main"),
+                        .help("Git branch to pin the cja dependency to. Default: pin to the git revision this CLI was built from (rev); falls back to branch main if the build has no git SHA; with --github, the fork must contain that commit")
+                        .value_name("BRANCH"),
                 ),
         )
         .subcommand(
@@ -272,9 +326,14 @@ fn main() -> Result<()> {
             let no_jobs = sub_matches.get_flag("no-jobs");
             let no_sessions = sub_matches.get_flag("no-sessions");
             let github_repo = sub_matches.get_one::<String>("github");
-            let branch = sub_matches
-                .get_one::<String>("branch")
-                .map_or("main", String::as_str);
+            let branch = sub_matches.get_one::<String>("branch").map(String::as_str);
+            let build_sha = effective_build_sha();
+            let pin = resolve_dep_pin(branch, &build_sha);
+            if matches!(pin, DepPin::MainFallback) {
+                eprintln!(
+                    "Warning: this CLI build has no usable git SHA; the generated cja dependency is unpinned (branch = \"main\"). Pass --branch or rebuild from a git checkout."
+                );
+            }
 
             // Warn if both --no-jobs and --no-cron are specified
             if no_jobs && no_cron {
@@ -289,7 +348,7 @@ fn main() -> Result<()> {
                 no_jobs,
                 no_sessions,
                 github_repo,
-                branch,
+                pin,
             )?;
         }
         Some(("init", sub_matches)) => {
@@ -298,9 +357,14 @@ fn main() -> Result<()> {
             let no_jobs = sub_matches.get_flag("no-jobs");
             let no_sessions = sub_matches.get_flag("no-sessions");
             let github_repo = sub_matches.get_one::<String>("github");
-            let branch = sub_matches
-                .get_one::<String>("branch")
-                .map_or("main", String::as_str);
+            let branch = sub_matches.get_one::<String>("branch").map(String::as_str);
+            let build_sha = effective_build_sha();
+            let pin = resolve_dep_pin(branch, &build_sha);
+            if matches!(pin, DepPin::MainFallback) {
+                eprintln!(
+                    "Warning: this CLI build has no usable git SHA; the generated cja dependency is unpinned (branch = \"main\"). Pass --branch or rebuild from a git checkout."
+                );
+            }
 
             // Warn if both --no-jobs and --no-cron are specified
             if no_jobs && no_cron {
@@ -309,7 +373,7 @@ fn main() -> Result<()> {
                 );
             }
 
-            init_project(bin_name, no_cron, no_jobs, no_sessions, github_repo, branch)?;
+            init_project(bin_name, no_cron, no_jobs, no_sessions, github_repo, pin)?;
         }
         Some(("sync-migrations", sub_matches)) => {
             let dry_run = sub_matches.get_flag("dry-run");
@@ -464,8 +528,7 @@ fn sync_migrations(dry_run: bool, manifest_path: Option<&Path>) -> Result<()> {
 /// merges cja's migrations with the app's and runs them under the boot lock
 /// (its `migrations/` dir starts empty, reserved for the app's own
 /// migrations), and depends on cja from git — `github_repo` customizes the
-/// repository and `branch` the branch (both default to the canonical repo's
-/// `main`).
+/// repository and `pin` how it is pinned (default: the CLI's build SHA).
 ///
 /// # Arguments
 ///
@@ -474,7 +537,7 @@ fn sync_migrations(dry_run: bool, manifest_path: Option<&Path>) -> Result<()> {
 /// * `no_jobs` - If true, excludes background job processing functionality (implies `no_cron`)
 /// * `no_sessions` - If true, excludes session management functionality
 /// * `github_repo` - Optional git repository URL for the cja dependency
-/// * `branch` - Branch of the cja git dependency (defaults to "main")
+/// * `pin` - How the cja git dependency is pinned (explicit branch, the CLI build SHA, or `main` fallback)
 ///
 /// # Returns
 ///
@@ -499,13 +562,13 @@ fn sync_migrations(dry_run: bool, manifest_path: Option<&Path>) -> Result<()> {
 /// use anyhow::Result;
 ///
 /// // Create a full-featured project
-/// create_project("my-app", false, false, false, None, "main")?;
+/// create_project("my-app", false, false, false, None, DepPin::MainFallback)?;
 ///
 /// // Create a minimal API server
-/// create_project("my-api", true, true, true, None, "main")?;
+/// create_project("my-api", true, true, true, None, DepPin::MainFallback)?;
 ///
 /// // Create a project with jobs but no cron from a custom branch
-/// create_project("my-worker", true, false, false, None, "develop")?;
+/// create_project("my-worker", true, false, false, None, DepPin::Branch("develop"))?;
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 fn create_project(
@@ -514,7 +577,7 @@ fn create_project(
     no_jobs: bool,
     no_sessions: bool,
     github_repo: Option<&String>,
-    branch: &str,
+    pin: DepPin<'_>,
 ) -> Result<()> {
     let project_path = Path::new(project_name);
 
@@ -538,7 +601,7 @@ fn create_project(
     let cargo_toml_content = generate_cargo_toml(
         project_name,
         github_repo,
-        branch,
+        &pin,
         no_cron,
         no_jobs,
         no_sessions,
@@ -579,8 +642,7 @@ fn create_project(
 /// which merges cja's migrations with the app's and runs them under the boot
 /// lock (the `migrations/` dir starts empty, reserved for the app's own
 /// migrations), and adds cja as a git dependency — `github_repo` customizes
-/// the repository and `branch` the branch (both default to the canonical
-/// repo's `main`).
+/// the repository and `pin` how it is pinned (default: the CLI's build SHA).
 ///
 /// # Arguments
 ///
@@ -589,7 +651,7 @@ fn create_project(
 /// * `no_jobs` - If true, excludes background job processing functionality (implies `no_cron`)
 /// * `no_sessions` - If true, excludes session management functionality
 /// * `github_repo` - Optional git repository URL for the cja dependency
-/// * `branch` - Branch of the cja git dependency (defaults to "main")
+/// * `pin` - How the cja git dependency is pinned (explicit branch, the CLI build SHA, or `main` fallback)
 ///
 /// # Returns
 ///
@@ -608,7 +670,7 @@ fn init_project(
     no_jobs: bool,
     no_sessions: bool,
     github_repo: Option<&String>,
-    branch: &str,
+    pin: DepPin<'_>,
 ) -> Result<()> {
     // Check if we're in a Cargo project
     let cargo_toml_path = Path::new("Cargo.toml");
@@ -681,7 +743,7 @@ fn init_project(
     }
 
     // Add dependencies
-    add_dependencies(github_repo, branch)?;
+    add_dependencies(github_repo, &pin)?;
 
     // Update Cargo.toml with [[bin]] section
     update_cargo_toml_bin(bin_name)?;
@@ -712,7 +774,7 @@ fn init_project(
 }
 
 // Helper function to add dependencies to a Cargo project
-fn add_dependencies(github_repo: Option<&String>, branch: &str) -> Result<()> {
+fn add_dependencies(github_repo: Option<&String>, pin: &DepPin<'_>) -> Result<()> {
     // Add CJA dependency using cargo add. There is no usable crates.io
     // release (the one 2024 publish cannot compile the templates), so the
     // dependency is always a git one; --branch overrides the default repo's
@@ -723,8 +785,17 @@ fn add_dependencies(github_repo: Option<&String>, branch: &str) -> Result<()> {
     cargo_add_cmd.arg("add");
     cargo_add_cmd.arg("cja");
     cargo_add_cmd.arg("--git").arg(repo);
-    cargo_add_cmd.arg("--branch").arg(branch);
-    println!("Using git repository: {repo} (branch: {branch})");
+    let (pin_flag, pin_value, pin_description) = match pin {
+        DepPin::Branch(b) => ("--branch", (*b).to_string(), format!("branch: {b}")),
+        DepPin::Rev(sha) => ("--rev", (*sha).to_string(), format!("rev: {sha}")),
+        DepPin::MainFallback => (
+            "--branch",
+            "main".to_string(),
+            "branch: main (unpinned)".to_string(),
+        ),
+    };
+    cargo_add_cmd.arg(pin_flag).arg(&pin_value);
+    println!("Using git repository: {repo} ({pin_description})");
 
     let output = cargo_add_cmd
         .output()
@@ -732,7 +803,7 @@ fn add_dependencies(github_repo: Option<&String>, branch: &str) -> Result<()> {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("cargo add failed: {stderr}");
+        anyhow::bail!("cargo add failed: {stderr}{}", rev_failure_hint(pin));
     }
 
     // Add other required dependencies
@@ -797,8 +868,8 @@ fn add_dependencies(github_repo: Option<&String>, branch: &str) -> Result<()> {
         .arg("cja-build")
         .arg("--git")
         .arg(repo)
-        .arg("--branch")
-        .arg(branch)
+        .arg(pin_flag)
+        .arg(&pin_value)
         .arg("--no-default-features");
 
     let output = build_cmd
@@ -806,9 +877,10 @@ fn add_dependencies(github_repo: Option<&String>, branch: &str) -> Result<()> {
         .context("Failed to add cja-build build dependency")?;
 
     if !output.status.success() {
-        eprintln!(
-            "Warning: Failed to add cja-build: {}",
-            String::from_utf8_lossy(&output.stderr)
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "cargo add cja-build failed: {stderr}{}",
+            rev_failure_hint(pin)
         );
     }
 
@@ -874,7 +946,7 @@ path = "src/bin/{bin_name}.rs"
 ///
 /// * `project_name` - The name to use in the `[package]` section
 /// * `github_repo` - Optional GitHub repository URL (defaults to <https://github.com/coreyja/cja>)
-/// * `branch` - Git branch to use (defaults to "main")
+/// * `pin` - How the cja dependencies are pinned (branch, rev, or `main` fallback)
 /// * `no_cron` - If true, excludes cron feature
 /// * `no_jobs` - If true, excludes jobs feature
 /// * `no_sessions` - If true, excludes sessions feature
@@ -886,21 +958,26 @@ path = "src/bin/{bin_name}.rs"
 /// # Examples
 ///
 /// ```rust
-/// let toml_content = generate_cargo_toml("my-awesome-app", None, "main", false, false, false);
+/// let sha = "0123456789abcdef0123456789abcdef01234567";
+/// let toml_content = generate_cargo_toml("my-awesome-app", None, &DepPin::Rev(sha), false, false, false);
 /// assert!(toml_content.contains("name = \"my-awesome-app\""));
-/// assert!(toml_content.contains("cja = { git = \"https://github.com/coreyja/cja\", branch = \"main\" }"));
+/// assert!(toml_content.contains(&format!("cja = {{ git = \"https://github.com/coreyja/cja\", rev = \"{sha}\" }}")));
+///
+/// let branch = generate_cargo_toml("my-awesome-app", None, &DepPin::Branch("develop"), false, false, false);
+/// assert!(branch.contains("cja = { git = \"https://github.com/coreyja/cja\", branch = \"develop\" }"));
 /// ```
 fn generate_cargo_toml(
     project_name: &str,
     github_repo: Option<&String>,
-    branch: &str,
+    pin: &DepPin<'_>,
     _no_cron: bool,
     _no_jobs: bool,
     _no_sessions: bool,
 ) -> String {
     // Build CJA dependency line
     let repo = github_repo.map_or("https://github.com/coreyja/cja", String::as_str);
-    let cja_dep = format!(r#"cja = {{ git = "{repo}", branch = "{branch}" }}"#);
+    let pin = pin_clause(pin);
+    let cja_dep = format!(r#"cja = {{ git = "{repo}", {pin} }}"#);
 
     format!(
         r#"[package]
@@ -920,7 +997,7 @@ maud = {{ version = "0.27", features = ["axum"] }}
 async-trait = "0.1"
 
 [build-dependencies]
-cja-build = {{ git = "{repo}", branch = "{branch}", default-features = false }}
+cja-build = {{ git = "{repo}", {pin}, default-features = false }}
 "#
     )
 }
@@ -1406,7 +1483,10 @@ fn generate_main_rs(no_cron: bool, no_jobs: bool, no_sessions: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{generate_cargo_toml, generate_main_rs};
+    use super::{
+        DepPin, build_cli, generate_cargo_toml, generate_main_rs, is_usable_git_sha,
+        resolve_dep_pin, rev_failure_hint,
+    };
 
     #[test]
     fn generated_boot_path_uses_cja_migrations() {
@@ -1508,26 +1588,113 @@ mod tests {
         assert!(!main_rs.contains("TODO"));
     }
 
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    const REPO: &str = "https://github.com/coreyja/cja";
+
     #[test]
     fn cargo_toml_defaults_to_git_dependency() {
-        let toml = generate_cargo_toml("myapp", None, "main", false, false, false);
-        assert!(
-            toml.contains(r#"cja = { git = "https://github.com/coreyja/cja", branch = "main" }"#)
-        );
+        let toml = generate_cargo_toml("myapp", None, &DepPin::Branch("main"), false, false, false);
+        assert!(toml.contains(&format!(r#"cja = {{ git = "{REPO}", branch = "main" }}"#)));
         assert!(toml.contains(
             r#"sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "json", "migrate", "sqlx-toml"] }"#
         ));
 
         // --branch without --github overrides the default repo's branch
-        let custom = generate_cargo_toml("myapp", None, "dev", false, false, false);
-        assert!(
-            custom.contains(r#"cja = { git = "https://github.com/coreyja/cja", branch = "dev" }"#)
-        );
-        assert!(toml.contains(
-            r#"cja-build = { git = "https://github.com/coreyja/cja", branch = "main", default-features = false }"#
+        let custom =
+            generate_cargo_toml("myapp", None, &DepPin::Branch("dev"), false, false, false);
+        assert!(custom.contains(&format!(r#"cja = {{ git = "{REPO}", branch = "dev" }}"#)));
+        assert!(toml.contains(&format!(
+            r#"cja-build = {{ git = "{REPO}", branch = "main", default-features = false }}"#
+        )));
+        assert!(custom.contains(&format!(
+            r#"cja-build = {{ git = "{REPO}", branch = "dev", default-features = false }}"#
+        )));
+    }
+
+    #[test]
+    fn cargo_toml_rev_pin_applies_to_cja_and_cja_build() {
+        let toml = generate_cargo_toml("myapp", None, &DepPin::Rev(SHA), false, false, false);
+        assert!(toml.contains(&format!(r#"cja = {{ git = "{REPO}", rev = "{SHA}" }}"#)));
+        assert!(toml.contains(&format!(
+            r#"cja-build = {{ git = "{REPO}", rev = "{SHA}", default-features = false }}"#
+        )));
+        assert!(!toml.contains("branch ="));
+    }
+
+    #[test]
+    fn cargo_toml_main_fallback_uses_branch_main() {
+        let toml = generate_cargo_toml("myapp", None, &DepPin::MainFallback, false, false, false);
+        assert!(toml.contains(&format!(r#"cja = {{ git = "{REPO}", branch = "main" }}"#)));
+        assert!(toml.contains(&format!(
+            r#"cja-build = {{ git = "{REPO}", branch = "main", default-features = false }}"#
+        )));
+        assert!(!toml.contains("rev ="));
+    }
+
+    #[test]
+    fn usable_git_sha_accepts_only_40_hex() {
+        assert!(is_usable_git_sha(SHA));
+        assert!(is_usable_git_sha(&SHA.to_uppercase()));
+        for bad in [
+            "VERGEN_IDEMPOTENT_OUTPUT",
+            "unknown",
+            "",
+            &SHA[..39],
+            &format!("{SHA}0"),
+            "g123456789abcdef0123456789abcdef01234567",
+            &format!(" {}", &SHA[..39]),
+            &format!("{SHA} "),
+        ] {
+            assert!(!is_usable_git_sha(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_dep_pin_cases() {
+        assert!(matches!(
+            resolve_dep_pin(Some("develop"), SHA),
+            DepPin::Branch("develop")
         ));
-        assert!(custom.contains(
-            r#"cja-build = { git = "https://github.com/coreyja/cja", branch = "dev", default-features = false }"#
+        assert!(matches!(
+            resolve_dep_pin(Some("develop"), "VERGEN_IDEMPOTENT_OUTPUT"),
+            DepPin::Branch("develop")
         ));
+        assert!(matches!(resolve_dep_pin(None, SHA), DepPin::Rev(s) if s == SHA));
+        for bad in ["VERGEN_IDEMPOTENT_OUTPUT", "", "junk"] {
+            assert!(matches!(resolve_dep_pin(None, bad), DepPin::MainFallback));
+        }
+    }
+
+    #[test]
+    fn rev_failure_hint_only_for_rev() {
+        let hint = rev_failure_hint(&DepPin::Rev(SHA));
+        assert!(hint.contains(&format!("cargo add failed for rev {SHA}")));
+        assert!(hint.contains("--branch"));
+        assert_eq!(rev_failure_hint(&DepPin::Branch("main")), "");
+        assert_eq!(rev_failure_hint(&DepPin::MainFallback), "");
+    }
+
+    #[test]
+    fn branch_arg_has_no_default() {
+        for sub in ["new", "init"] {
+            let args: Vec<&str> = if sub == "new" {
+                vec!["cja", "new", "x"]
+            } else {
+                vec!["cja", "init"]
+            };
+            let m = build_cli().try_get_matches_from(args.clone()).unwrap();
+            let (_, sm) = m.subcommand().unwrap();
+            assert_eq!(sm.get_one::<String>("branch"), None, "{sub}");
+
+            let mut with = args;
+            with.extend(["--branch", "main"]);
+            let m = build_cli().try_get_matches_from(with).unwrap();
+            let (_, sm) = m.subcommand().unwrap();
+            assert_eq!(
+                sm.get_one::<String>("branch").map(String::as_str),
+                Some("main"),
+                "{sub}"
+            );
+        }
     }
 }
