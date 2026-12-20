@@ -13,6 +13,7 @@
 // instead). These test tools mirror the README's documented shape.
 #![allow(clippy::unused_async, clippy::unnecessary_wraps)]
 
+use std::cell::Cell;
 use std::error::Error as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -409,12 +410,26 @@ async fn jobs_for(db: &sqlx::PgPool, run: RunId) -> i64 {
 
 /// The run status commits before the handler deletes the job row. Cancelling
 /// a zero-drain worker in that gap can leave the row behind (DEV-2304).
-async fn wait_terminal_and_row_gone(db: &sqlx::PgPool, run: RunId, status: RunStatus) {
+/// Return the highest `error_count` observed across polls so callers can
+/// detect a scheduled retry even if it later completes as a no-op.
+#[must_use]
+async fn wait_terminal_and_row_gone(db: &sqlx::PgPool, run: RunId, status: RunStatus) -> i32 {
+    let max_error_count = Cell::new(0);
     wait_until(|| async {
         let current = status_of(db, run).await;
-        (current == status && jobs_for(db, run).await == 0).then_some(())
+        let counts: Vec<i32> = sqlx::query_scalar(
+            "SELECT error_count FROM jobs WHERE name = 'AdvanceRunJob' AND payload->>'run_id' = $1",
+        )
+        .bind(run.0.to_string())
+        .fetch_all(db)
+        .await
+        .expect("read job rows");
+        if let Some(count) = counts.iter().max() {
+            max_error_count.set(max_error_count.get().max(*count));
+        }
+        (current == status && counts.is_empty()).then_some(max_error_count.get())
     })
-    .await;
+    .await
 }
 
 /// Number of UNLOCKED `AdvanceRunJob` rows for the run — the dedup
@@ -971,13 +986,18 @@ async fn model_content_nul_fails_the_run_unstorable() {
         .expect("start");
 
     let (worker, token) = spawn_worker(&env.state, Duration::from_millis(10)).await;
-    wait_terminal_and_row_gone(&env.db, run, RunStatus::Failed).await;
+    let max_error_count = wait_terminal_and_row_gone(&env.db, run, RunStatus::Failed).await;
     token.cancel();
     tokio::time::timeout(Duration::from_secs(10), async {
         let _ = worker.await;
     })
     .await
     .expect("worker exited");
+
+    assert_eq!(
+        max_error_count, 0,
+        "no retry was ever scheduled for unstorable content"
+    );
 
     let view = view_of(&env.db, run).await;
     assert_eq!(view.status, RunStatus::Failed);
@@ -1036,13 +1056,18 @@ async fn ask_suspends_and_answer_resumes_as_tool_result() {
     // Drive via a real job worker so the job row's lifecycle is real: only
     // this path can honestly assert a waiting run holds no worker and no job.
     let (worker, token) = spawn_worker(&env.state, Duration::from_millis(10)).await;
-    wait_terminal_and_row_gone(&env.db, run, RunStatus::Waiting).await;
+    let max_error_count = wait_terminal_and_row_gone(&env.db, run, RunStatus::Waiting).await;
     token.cancel();
     tokio::time::timeout(Duration::from_secs(10), async {
         let _ = worker.await;
     })
     .await
     .expect("worker exited");
+
+    assert_eq!(
+        max_error_count, 0,
+        "no retry was ever scheduled while suspending for an answer"
+    );
 
     let view = view_of(&env.db, run).await;
     assert_eq!(
@@ -1373,13 +1398,18 @@ async fn cancel_during_in_flight_ask_reply_cancels_the_run() {
     durable::cancel(&env.state, run)
         .await
         .expect("cancel while the ask reply is in flight returns Ok");
-    wait_terminal_and_row_gone(&env.db, run, RunStatus::Cancelled).await;
+    let max_error_count = wait_terminal_and_row_gone(&env.db, run, RunStatus::Cancelled).await;
     token.cancel();
     tokio::time::timeout(Duration::from_secs(10), async {
         let _ = worker.await;
     })
     .await
     .expect("worker exited");
+
+    assert_eq!(
+        max_error_count, 0,
+        "no retry was ever scheduled for the cancelled run"
+    );
 
     let view = view_of(&env.db, run).await;
     assert_eq!(view.status, RunStatus::Cancelled);
@@ -1561,13 +1591,18 @@ async fn gateway_timeout_fails_the_run_without_retry() {
         .expect("start");
 
     let (worker, token) = spawn_worker(&env.state, Duration::from_millis(10)).await;
-    wait_terminal_and_row_gone(&env.db, run, RunStatus::Failed).await;
+    let max_error_count = wait_terminal_and_row_gone(&env.db, run, RunStatus::Failed).await;
     token.cancel();
     tokio::time::timeout(Duration::from_secs(10), async {
         let _ = worker.await;
     })
     .await
     .expect("worker exited");
+
+    assert_eq!(
+        max_error_count, 0,
+        "no retry was ever scheduled after the gateway timeout"
+    );
 
     let view = view_of(&env.db, run).await;
     assert_eq!(view.status, RunStatus::Failed);
@@ -1928,7 +1963,8 @@ async fn progress_separated_errors_requeue_on_a_fresh_job_row() {
     // shutdown_drain_timeout is ZERO, so a cancel landing between the
     // terminal commit and the handler's row DELETE would leave the row
     // behind (the known DEV-2304 flake shape) and fail the final count.
-    wait_terminal_and_row_gone(&env.db, run, RunStatus::Succeeded).await;
+    max_error_count =
+        max_error_count.max(wait_terminal_and_row_gone(&env.db, run, RunStatus::Succeeded).await);
     token.cancel();
     tokio::time::timeout(Duration::from_secs(10), async {
         let _ = worker.await;
@@ -2476,13 +2512,18 @@ async fn multiple_asks_suspend_sequentially() {
     durable::answer(&env.state, run, "second answer")
         .await
         .expect("answer second");
-    wait_terminal_and_row_gone(&env.db, run, RunStatus::Succeeded).await;
+    let max_error_count = wait_terminal_and_row_gone(&env.db, run, RunStatus::Succeeded).await;
     token.cancel();
     tokio::time::timeout(Duration::from_secs(10), async {
         let _ = worker.await;
     })
     .await
     .expect("worker exited");
+
+    assert_eq!(
+        max_error_count, 0,
+        "no retry was ever scheduled while completing the asks"
+    );
 
     // Tool results for BOTH call ids, in call order. rig commits a whole
     // tool batch as ONE user message with one content item per result, so
