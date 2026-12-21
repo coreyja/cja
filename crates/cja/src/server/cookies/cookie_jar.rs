@@ -8,6 +8,11 @@ use tracing::error;
 
 use crate::app_state::AppState;
 
+/// Axum extractor for private (encrypted and authenticated) cookies.
+///
+/// Every cookie added, read, or removed through this jar is encrypted with the
+/// app's [`AppState::cookie_key`]. Requires the cookie middleware that cja's
+/// server installs; extraction fails with a `500` without it.
 pub struct CookieJar<AS> {
     cookies: tower_cookies::Cookies,
     state: AS,

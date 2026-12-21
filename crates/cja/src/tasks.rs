@@ -250,6 +250,7 @@ impl Supervisor {
         self.shutdown.clone()
     }
 
+    /// The shutdown budget this supervisor enforces.
     #[must_use]
     pub fn budget(&self) -> ShutdownBudget {
         self.budget

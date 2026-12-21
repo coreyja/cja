@@ -65,7 +65,7 @@
 //! # Tests
 //!
 //! `#[sqlx::test]` only sees the combined set through a `&'static Migrator`; see
-//! [`combined_migrator!`] and the `cja::testing` module docs.
+//! [`combined_migrator!`](crate::combined_migrator!) and the `cja::testing` module docs.
 
 use std::collections::BTreeMap;
 use std::time::Duration;

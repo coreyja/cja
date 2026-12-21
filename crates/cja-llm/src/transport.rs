@@ -721,10 +721,6 @@ impl AttemptResult {
 /// send (terminal once queued), status classification (429/5xx and the
 /// once-only stale-key retry retry; 402, the wrapper 403s, and every other
 /// 4xx do not), all under one total deadline that also caps the backoff.
-#[expect(
-    clippy::result_large_err,
-    reason = "rig's HttpClientExt fixes the error type"
-)]
 async fn run_loop(
     inner: Arc<Inner>,
     parts: http::request::Parts,

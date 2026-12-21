@@ -105,6 +105,8 @@ use tokio::net::TcpListener;
 use tower_cookies::CookieManagerLayer;
 use tower_service::Service;
 
+/// Private cookie handling: the app's [`CookieKey`](cookies::CookieKey) and the
+/// [`CookieJar`](cookies::CookieJar) extractor.
 pub mod cookies {
     mod cookie_key;
     pub use cookie_key::{CookieKey, CookieKeyError};
@@ -122,6 +124,7 @@ pub use app::App;
 
 pub mod error;
 
+/// Experimental page-building types.
 pub mod page;
 
 pub mod routes;
@@ -135,8 +138,15 @@ pub mod session;
 #[cfg(feature = "postgres")]
 pub mod user;
 
+/// Request tracing middleware and per-request user attribution.
 pub mod trace;
 
+/// Run `routes` with cja's middleware (request tracing and cookies) until the
+/// server fails.
+///
+/// Listens on the systemfd-provided socket when present, otherwise on
+/// `0.0.0.0:$PORT` (default `3000`). For graceful shutdown use
+/// [`run_server_until`].
 pub async fn run_server<AS: Clone + Sync + Send + 'static, S, E>(
     routes: axum::Router<AS>,
 ) -> color_eyre::Result<()>
