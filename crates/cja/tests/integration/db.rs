@@ -7,10 +7,12 @@
 
 use std::time::{Duration, Instant};
 
-use cja::db::{MIGRATION_LOCK_ID, merge_migrators, migrate_all, migrate_all_with};
+use cja::db::{
+    MIGRATION_LOCK_ID, connect_and_migrate, merge_migrators, migrate_all, migrate_all_with,
+};
 use sqlx::SqlSafeStr as _;
 use sqlx::migrate::{Migration, MigrationType, Migrator};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row as _};
 
 const CJA_VERSION_COUNT: i64 = 10;
@@ -269,6 +271,35 @@ async fn second_migrate_all_run_is_a_noop() {
     let before = versions(&pool).await;
     migrate_all(&pool, &app_fixture()).await.unwrap();
     assert_eq!(versions(&pool).await, before);
+    wait_until_no_advisory_locks(&pool).await;
+}
+
+#[tokio::test]
+async fn migrate_all_refuses_a_neon_pooler_host_before_connecting() {
+    let options: PgConnectOptions = "postgres://u:p@ep-x-pooler.us-east-2.aws.neon.tech:5432/d"
+        .parse()
+        .unwrap();
+    let pool = PgPoolOptions::new().connect_lazy_with(options);
+    let result = tokio::time::timeout(Duration::from_secs(5), migrate_all(&pool, &app_fixture()))
+        .await
+        .expect("refusal must not attempt a network connection");
+    let err = format!("{:#}", result.unwrap_err());
+    assert!(err.contains("use the direct endpoint"), "{err}");
+    assert!(err.contains("ep-x-pooler.us-east-2.aws.neon.tech"), "{err}");
+    assert_eq!(pool.size(), 0, "no connection should have been opened");
+}
+
+#[tokio::test]
+async fn connect_and_migrate_refuses_a_neon_pooler_url_before_connecting() {
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_and_migrate("postgres://u:p@ep-x-pooler.invalid:5432/d", &app_fixture()),
+    )
+    .await
+    .expect("refusal must not attempt a network connection");
+    let err = format!("{:#}", result.unwrap_err());
+    assert!(err.contains("use the direct endpoint"), "{err}");
+    assert!(!err.contains("failed to connect to the database"), "{err}");
 }
 
 #[tokio::test]
@@ -704,5 +735,134 @@ async fn session_columns_reject_incompatible_schema_atomically() {
         .await
         .unwrap();
         cja::db::run_migrations(&p).await.unwrap();
+    }
+}
+
+/// Runs only in the `pgbouncer-refusal` CI job, which starts `PgBouncer` in
+/// transaction mode with three FIFO-rotated server backends in front of a
+/// dedicated database that `DATABASE_URL` reaches directly.
+mod pgbouncer {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    async fn migrations_table_exists(direct: &PgPool) -> bool {
+        let found: Option<String> =
+            sqlx::query_scalar("SELECT to_regclass('public._sqlx_migrations')::text")
+                .fetch_one(direct)
+                .await
+                .unwrap();
+        found.is_some()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs CJA_TEST_PGBOUNCER_URL; run by the pgbouncer-refusal CI job"]
+    async fn transaction_mode_pooler_is_refused() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let pooled_url =
+                std::env::var("CJA_TEST_PGBOUNCER_URL").expect("CJA_TEST_PGBOUNCER_URL is unset");
+            let direct_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is unset");
+            let direct = PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&direct_url)
+                .await
+                .unwrap();
+
+            // Both URLs must reach the same database.
+            sqlx::query("CREATE TABLE IF NOT EXISTS cja_pgbouncer_marker (token text)")
+                .execute(&direct)
+                .await
+                .unwrap();
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let token = format!("{}-{nanos}", std::process::id());
+            sqlx::query("INSERT INTO cja_pgbouncer_marker (token) VALUES ($1)")
+                .bind(&token)
+                .execute(&direct)
+                .await
+                .unwrap();
+            let probe = PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&pooled_url)
+                .await
+                .unwrap();
+            let seen: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM cja_pgbouncer_marker WHERE token = $1")
+                    .bind(&token)
+                    .fetch_one(&probe)
+                    .await
+                    .unwrap();
+            probe.close().await;
+            assert_eq!(
+                seen, 1,
+                "CJA_TEST_PGBOUNCER_URL and DATABASE_URL do not reach the same database"
+            );
+            assert!(
+                !migrations_table_exists(&direct).await,
+                "_sqlx_migrations already exists; the refusal test needs a fresh database"
+            );
+
+            // Force PgBouncer to open exactly three server backends.
+            let warm = PgPoolOptions::new()
+                .max_connections(3)
+                .connect(&pooled_url)
+                .await
+                .unwrap();
+            let (t1, t2, t3) = tokio::try_join!(warm.begin(), warm.begin(), warm.begin()).unwrap();
+            let mut pids = Vec::new();
+            for mut tx in [t1, t2, t3] {
+                let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+                pids.push((pid, tx));
+            }
+            let distinct: std::collections::BTreeSet<i32> =
+                pids.iter().map(|(pid, _)| *pid).collect();
+            assert_eq!(distinct.len(), 3, "expected three distinct server backends");
+            for (_, tx) in pids {
+                tx.commit().await.unwrap();
+            }
+            warm.close().await;
+
+            // One client, and cold statements rotate across backends.
+            let pooled = PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&pooled_url)
+                .await
+                .unwrap();
+            let a: i32 = sqlx::query_scalar("SELECT pg_backend_pid() WHERE $1::int4 = 1 /* sanity-a */")
+                .bind(1_i32)
+                .fetch_one(&pooled)
+                .await
+                .unwrap();
+            let b: i32 = sqlx::query_scalar("SELECT pg_backend_pid() WHERE $1::int4 = 1 /* sanity-b */")
+                .bind(1_i32)
+                .fetch_one(&pooled)
+                .await
+                .unwrap();
+            assert_ne!(
+                a, b,
+                "PgBouncer is not rotating three servers (check server_round_robin / default_pool_size)"
+            );
+
+            let migrator =
+                merge_migrators(&sqlx::migrate!("./migrations"), &app_fixture()).unwrap();
+            let err = migrate_all_with(&pooled, &migrator).await.unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains("use the direct endpoint"), "{err}");
+            assert!(err.contains("transaction-mode pooler"), "{err}");
+            assert!(
+                !migrations_table_exists(&direct).await,
+                "migration DDL ran before the refusal"
+            );
+
+            pooled.close().await;
+            direct.close().await;
+        })
+        .await
+        .expect("pgbouncer refusal test timed out");
     }
 }

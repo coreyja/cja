@@ -259,8 +259,19 @@ Rules:
   internal lock remain a residual hazard.
 - Never set `lock_timeout` / `statement_timeout` before taking the boot lock;
   the helper sets no timeouts and its poll loop is deliberately unbounded.
-- Session advisory locks break under transaction-mode poolers (PgBouncer, Neon
-  pooled endpoints). Use a direct endpoint for `connect_and_migrate`.
+- **Transaction-mode poolers are refused.** When the host contains `-pooler.`
+  (Neon pooled endpoint), `connect_and_migrate` refuses before connecting, and
+  `migrate_all` / `cja migrate run` refuse before taking the boot lock. For any
+  other pooler, all three refuse when the statement right after
+  `pg_try_advisory_lock` runs on a different backend or does not see the lock
+  in `pg_locks`. Both errors say `use the direct endpoint`. The second check
+  only fires when the pooler actually switches backends, so a PgBouncer that
+  reuses one backend can still pass it: configure a direct endpoint
+  regardless. If the second check fires, the lock may stay on the pooler's
+  server backend until the pooler recycles it (`server_lifetime` /
+  `server_idle_timeout`) or an operator terminates that backend. There is no
+  override. Apps may keep a pooled URL for their runtime pool, but must migrate
+  through the direct one (for Neon: the same host without `-pooler`).
 - If you hand-roll anyway: pin one connection, never unlock through the pool,
   poll rather than park, always close before returning.
 
@@ -282,6 +293,8 @@ Rules:
 
 1. Rehearse on a copy; snapshot; quiesce; ledger rewrite (if any); deploy the
    adoption PR; verify `_sqlx_migrations` and `Migration lock unlocked` in logs.
+   Confirm the migrating `DATABASE_URL` is a direct endpoint (no `-pooler.`)
+   before deploying a cja bump that includes DEV-3344.
 2. Rollback for the section 5 rewrites: inverse guarded ledger statement
    first, then redeploy the old binary. This does not apply to Arena.
 3. Arena: roll forward only. After the first guard commits, the old binary may
