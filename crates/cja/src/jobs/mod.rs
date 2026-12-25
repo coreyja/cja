@@ -278,6 +278,7 @@ async fn enqueue_core<AppState: AS, J: Job<AppState>>(
     result
 }
 
+/// Job registries: dispatch a stored job row to its [`Job`] implementation.
 pub mod registry;
 
 pub use tokio_util::sync::CancellationToken;
@@ -295,10 +296,13 @@ pub use worker::{
 /// [`crate::jobs::JobMaxRuntimeExceeded`]'s message (`Duration`'s `Debug`).
 pub const DEFAULT_MAX_RUNTIME: Duration = Duration::from_mins(15);
 
+/// Why a job could not be enqueued.
 #[derive(Debug, Error)]
 pub enum EnqueueError {
+    /// The database insert failed.
     #[error("SqlxError: {0}")]
     SqlxError(#[from] sqlx::Error),
+    /// The job could not be serialized to JSON.
     #[error("SerdeJsonError: {0}")]
     SerdeJsonError(#[from] serde_json::Error),
 }
@@ -889,6 +893,7 @@ pub trait Job<AppState: AS>:
     }
 }
 
+/// The job worker loop and its configuration.
 pub mod worker;
 
 #[cfg(test)]

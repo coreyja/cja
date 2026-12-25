@@ -2,6 +2,11 @@ use std::{fmt::Debug, ops::Deref};
 
 use base64::{DecodeError, Engine};
 
+/// The master key used to sign and encrypt cja's private cookies.
+///
+/// Derefs to [`tower_cookies::Key`]. Resolve it once at boot with
+/// [`CookieKey::from_env_or_generate`] and keep it in your
+/// [`AppState`](crate::app_state::AppState).
 #[derive(Clone)]
 pub struct CookieKey(pub tower_cookies::Key);
 
@@ -13,12 +18,18 @@ impl Deref for CookieKey {
     }
 }
 
+/// Why a `COOKIE_KEY` value was rejected.
 #[derive(Debug, thiserror::Error)]
 pub enum CookieKeyError {
+    /// The value is not valid standard base64.
     #[error("COOKIE_KEY is not valid base64: {0}")]
     InvalidBase64(#[from] DecodeError),
+    /// The value decodes to fewer than 32 bytes.
     #[error("COOKIE_KEY decodes to {len} bytes; it must be at least 32")]
-    TooShort { len: usize },
+    TooShort {
+        /// Number of decoded bytes.
+        len: usize,
+    },
 }
 
 impl CookieKey {

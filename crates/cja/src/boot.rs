@@ -3,7 +3,7 @@
 //! [`run`] replaces the `run_application` / `run_tasks` / `is_feature_enabled`
 //! trio that apps used to copy into `main.rs`. [`feature_enabled`] is the one
 //! public `{FEATURE}_DISABLED` reader; the spawn helpers on
-//! [`Supervisor`](crate::tasks::Supervisor) use it.
+//! [`Supervisor`] use it.
 
 use std::future::Future;
 
