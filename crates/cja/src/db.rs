@@ -52,9 +52,18 @@
 //! pool, poll rather than park, and always close the connection before
 //! returning.
 //!
-//! Session advisory locks do not work through transaction-mode poolers
-//! (`PgBouncer`, Neon pooled endpoints): point [`connect_and_migrate`] at a
-//! direct endpoint.
+//! Session advisory locks do not survive transaction-mode poolers
+//! (`PgBouncer`, Neon pooled endpoints), so [`migrate_all_with`] (and
+//! everything built on it) refuses them. It does so in two steps. Before
+//! acquiring the migration connection, it rejects a pool whose host contains
+//! `-pooler.` (Neon's pooled endpoint naming), which is deterministic;
+//! [`connect_and_migrate`] applies the same check to the URL before it
+//! connects at all. Right after taking the lock and before any DDL, it checks
+//! in one statement that the answering backend is the one that took the lock
+//! and that `pg_locks` shows it holding the lock. That second check is a
+//! tripwire: a pooler that happens to reuse the same backend passes it, so it
+//! catches drift only when drift occurs. Use the direct endpoint. There is no
+//! opt-out.
 //!
 //! # Schema contract
 //!
@@ -72,6 +81,7 @@ use std::time::Duration;
 
 use color_eyre::eyre::{WrapErr as _, bail, eyre};
 use sqlx::migrate::{Migration, Migrator};
+use sqlx::postgres::PgConnectOptions;
 
 /// The ecosystem boot-migration advisory lock id. It matches the value cja.app,
 /// arena and hookstream already use, so mixed-version fleets sharing one
@@ -230,8 +240,12 @@ macro_rules! combined_migrator {
 /// # Errors
 ///
 /// Fails on merge conflicts, applied-checksum drift, a migration error, or a
-/// failure to release the lock or close the migration connection. The lock is
-/// released and the connection closed on every path.
+/// failure to release the lock or close the migration connection. Also
+/// refuses a transaction-mode pooler (a Neon `-pooler.` host, or a lock that
+/// is not held by the pinned backend right after acquisition). The connection
+/// is closed and the unlock attempted on every path; if a pooler moved the
+/// session to another backend, that unlock is best effort and the lock can
+/// stay on the backend that took it until the pooler recycles it.
 pub async fn migrate_all(db_pool: &sqlx::PgPool, app_migrator: &Migrator) -> crate::Result<()> {
     let migrator = combined_migrator(app_migrator)?;
     migrate_all_with(db_pool, &migrator).await
@@ -246,27 +260,31 @@ pub async fn migrate_all(db_pool: &sqlx::PgPool, app_migrator: &Migrator) -> cra
 ///
 /// Same as [`migrate_all`] minus merge conflicts.
 pub async fn migrate_all_with(db_pool: &sqlx::PgPool, migrator: &Migrator) -> crate::Result<()> {
+    refuse_known_pooler(&db_pool.connect_options())?;
+
     let mut conn = db_pool.acquire().await?;
     conn.close_on_drop();
 
     let mut polls = 0_u32;
-    loop {
-        let acquired: Option<bool> = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-            .bind(MIGRATION_LOCK_ID)
-            .fetch_one(&mut *conn)
-            .await?;
+    let lock_pid = loop {
+        let (acquired, pid): (Option<bool>, i32) =
+            sqlx::query_as("SELECT pg_try_advisory_lock($1), pg_backend_pid()")
+                .bind(MIGRATION_LOCK_ID)
+                .fetch_one(&mut *conn)
+                .await?;
         if acquired == Some(true) {
-            break;
+            break pid;
         }
         polls += 1;
         tracing::debug!(lock_id = MIGRATION_LOCK_ID, "migration lock held elsewhere");
         tokio::time::sleep(MIGRATION_LOCK_POLL_INTERVAL).await;
-    }
+    };
     if polls > 0 {
         tracing::info!(polls, "waited for another instance's migration lock");
     }
 
     let migration_result: crate::Result<()> = async {
+        verify_lock_owner(&mut conn, lock_pid).await?;
         preflight_applied_checksums(&mut conn, migrator).await?;
         log_pending(&mut conn, migrator).await;
         run_merged(&mut conn, migrator).await?;
@@ -299,20 +317,76 @@ pub async fn migrate_all_with(db_pool: &sqlx::PgPool, migrator: &Migrator) -> cr
 
 /// Connect a pool (max 5 connections) and run [`migrate_all`] on it.
 ///
+/// Refuses a Neon pooled (`-pooler.`) URL before connecting, and
+/// transaction-mode poolers in general via [`migrate_all`]; pass a direct
+/// endpoint.
+///
 /// # Errors
 ///
-/// Fails if the connection cannot be made or [`migrate_all`] fails.
+/// Fails if the URL is invalid or a known pooler, the connection cannot be
+/// made, or [`migrate_all`] fails.
 pub async fn connect_and_migrate(
     database_url: &str,
     app_migrator: &Migrator,
 ) -> crate::Result<sqlx::PgPool> {
+    let options: PgConnectOptions = database_url.parse().wrap_err("invalid database URL")?;
+    refuse_known_pooler(&options)?;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(5)
-        .connect(database_url)
+        .connect_with(options)
         .await
         .wrap_err("failed to connect to the database")?;
     migrate_all(&pool, app_migrator).await?;
     Ok(pool)
+}
+
+/// True for Neon pooled endpoint hosts (`ep-…-pooler.<region>.aws.neon.tech`).
+fn is_neon_pooler_host(host: &str) -> bool {
+    host.to_ascii_lowercase().contains("-pooler.")
+}
+
+/// Refuses before any database contact when the pool targets a known
+/// transaction-mode pooler host.
+fn refuse_known_pooler(options: &PgConnectOptions) -> crate::Result<()> {
+    let host = options.get_host();
+    if is_neon_pooler_host(host) {
+        bail!(
+            "refusing to migrate through Neon's pooled endpoint {host:?}: session advisory locks \
+             do not survive transaction-mode poolers; use the direct endpoint (the host without \
+             `-pooler`) for migrations (see docs/migrations.md §6)"
+        );
+    }
+    Ok(())
+}
+
+/// Confirms in one statement that the pinned connection's backend is the one
+/// that took the boot lock and that `pg_locks` shows it holding the lock.
+/// An int8 advisory key is stored as `classid` (high 32 bits) / `objid` (low
+/// 32 bits) with `objsubid = 1`. The `pid` filter is load-bearing: `pg_locks`
+/// is cluster-wide.
+const LOCK_OWNER_PROBE: &str = "SELECT pg_backend_pid() AS pid, \
+     EXISTS ( \
+       SELECT 1 FROM pg_locks \
+       WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+         AND pid = pg_backend_pid() \
+         AND ((classid::bigint << 32) | objid::bigint) = $1 \
+     ) AS held";
+
+/// Confirms the pinned connection still owns the boot lock, before any DDL.
+async fn verify_lock_owner(conn: &mut sqlx::PgConnection, lock_pid: i32) -> crate::Result<()> {
+    let (pid, held): (i32, bool) = sqlx::query_as(LOCK_OWNER_PROBE)
+        .bind(MIGRATION_LOCK_ID)
+        .fetch_one(&mut *conn)
+        .await?;
+    if pid != lock_pid || !held {
+        bail!(
+            "refusing to migrate: the boot migration lock was taken on backend {lock_pid} but the \
+             next statement ran on backend {pid} (lock visible: {held}); this looks like a \
+             transaction-mode pooler (PgBouncer, Neon pooled endpoint). Session advisory locks do \
+             not survive those; use the direct endpoint for migrations (see docs/migrations.md §6)"
+        );
+    }
+    Ok(())
 }
 
 /// Runs the merged migrator on the held connection. Uses sqlx's doc-hidden
@@ -406,7 +480,12 @@ mod tests {
     use sqlx::SqlSafeStr as _;
     use sqlx::migrate::{Migration, MigrationType, Migrator};
 
-    use super::combined_migrator;
+    use sqlx::postgres::PgConnectOptions;
+
+    use super::{
+        MIGRATION_LOCK_ID, combined_migrator, is_neon_pooler_host, refuse_known_pooler,
+        verify_lock_owner,
+    };
 
     const ADD_JOBS: i64 = 20_231_210_151_519;
     const ADD_CRONS: i64 = 20_240_228_040_146;
@@ -567,5 +646,86 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, 11);
+    }
+
+    #[test]
+    fn neon_pooler_hosts_are_detected() {
+        for host in [
+            "ep-cool-darkness-123456-pooler.us-east-2.aws.neon.tech",
+            "EP-X-POOLER.C-2.US-EAST-1.AWS.NEON.TECH",
+        ] {
+            assert!(is_neon_pooler_host(host), "{host} should be a pooler");
+        }
+        for host in [
+            "ep-cool-darkness-123456.us-east-2.aws.neon.tech",
+            "localhost",
+            "127.0.0.1",
+            "db.example.com",
+            "pooler.internal",
+        ] {
+            assert!(!is_neon_pooler_host(host), "{host} should be direct");
+        }
+    }
+
+    #[test]
+    fn refuse_known_pooler_names_the_fix() {
+        let pooled: PgConnectOptions = "postgres://u:p@ep-x-pooler.us-east-2.aws.neon.tech/db"
+            .parse()
+            .unwrap();
+        let err = format!("{:#}", refuse_known_pooler(&pooled).unwrap_err());
+        assert!(err.contains("use the direct endpoint"), "{err}");
+        assert!(err.contains("transaction-mode pooler"), "{err}");
+        assert!(err.contains("ep-x-pooler.us-east-2.aws.neon.tech"), "{err}");
+
+        let direct: PgConnectOptions = "postgres://u:p@ep-x.us-east-2.aws.neon.tech/db"
+            .parse()
+            .unwrap();
+        assert!(refuse_known_pooler(&direct).is_ok());
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn verify_lock_owner_detects_a_foreign_backend(pool: sqlx::PgPool) {
+        let mut a = pool.acquire().await.unwrap();
+        let (locked, pid_a): (Option<bool>, i32) =
+            sqlx::query_as("SELECT pg_try_advisory_lock($1), pg_backend_pid()")
+                .bind(MIGRATION_LOCK_ID)
+                .fetch_one(&mut *a)
+                .await
+                .unwrap();
+        assert_eq!(locked, Some(true));
+
+        let mut b = pool.acquire().await.unwrap();
+        let pid_b: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *b)
+            .await
+            .unwrap();
+        assert_ne!(pid_a, pid_b);
+
+        // Wrong backend, and that backend does not hold the lock.
+        let err = format!("{:#}", verify_lock_owner(&mut b, pid_a).await.unwrap_err());
+        assert!(err.contains("use the direct endpoint"), "{err}");
+        assert!(err.contains("lock visible: false"), "{err}");
+        // Right pid, but the lock is not held by it (a pid-only check would pass).
+        let err = format!("{:#}", verify_lock_owner(&mut b, pid_b).await.unwrap_err());
+        assert!(err.contains("use the direct endpoint"), "{err}");
+        assert!(err.contains("lock visible: false"), "{err}");
+        // The owner passes.
+        verify_lock_owner(&mut a, pid_a).await.unwrap();
+        // Lock held, but the recorded pid differs.
+        let err = format!(
+            "{:#}",
+            verify_lock_owner(&mut a, pid_a + 1).await.unwrap_err()
+        );
+        assert!(err.contains("use the direct endpoint"), "{err}");
+        assert!(err.contains("lock visible: true"), "{err}");
+
+        let unlocked: Option<bool> = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+            .bind(MIGRATION_LOCK_ID)
+            .fetch_one(&mut *a)
+            .await
+            .unwrap();
+        assert_eq!(unlocked, Some(true));
+        drop(b);
+        drop(a);
     }
 }

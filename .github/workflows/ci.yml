@@ -231,6 +231,60 @@ jobs:
           grep -q 'test git_sha_build_info ... ok' "$RUNNER_TEMP/gitsha.log"
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/gitsha.log"
 
+  pgbouncer-refusal:
+    name: migrate_all refuses PgBouncer transaction mode
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: cja_pgbouncer_refusal
+        options: >-
+          --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+        ports:
+          - 5432:5432
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/cja_pgbouncer_refusal
+      CJA_TEST_PGBOUNCER_URL: postgresql://postgres@127.0.0.1:6432/cja_pgbouncer_refusal
+      SQLX_OFFLINE: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve Rust toolchain
+        run: |
+          ver="$(grep -oP 'channel\s*=\s*"\K[^"]+' rust-toolchain.toml)"
+          echo "Resolved toolchain: $ver"
+          echo "RUST_TOOLCHAIN=$ver" >> "$GITHUB_ENV"
+          echo "RUSTUP_TOOLCHAIN=$ver" >> "$GITHUB_ENV"
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Install and start PgBouncer
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y pgbouncer
+          sudo systemctl stop pgbouncer || true
+          sudo systemctl disable pgbouncer || true
+          /usr/sbin/pgbouncer --version
+          rt="$RUNNER_TEMP/pgbouncer"
+          mkdir -p "$rt"
+          cp crates/cja/tests/fixtures/pgbouncer/{pgbouncer.ini,userlist.txt} "$rt/"
+          sed -i "s|@RUNTIME_DIR@|$rt|g" "$rt/pgbouncer.ini"
+          /usr/sbin/pgbouncer -d "$rt/pgbouncer.ini"
+          for _ in $(seq 30); do pg_isready -h 127.0.0.1 -p 6432 && break; sleep 1; done
+          pg_isready -h 127.0.0.1 -p 6432 || { echo '::error::pgbouncer did not come up'; cat "$rt/pgbouncer.log" || true; exit 1; }
+      - name: Run the PgBouncer refusal test
+        run: |
+          set -euo pipefail
+          cargo test -p cja --test lib integration::db::pgbouncer::transaction_mode_pooler_is_refused -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/test.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/test.log"
+      - name: PgBouncer log
+        if: failure()
+        run: cat "$RUNNER_TEMP/pgbouncer/pgbouncer.log" || true
+
   workflow-lint:
     name: Workflow Lint
     runs-on: ubuntu-latest

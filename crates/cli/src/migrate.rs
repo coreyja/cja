@@ -212,8 +212,9 @@ fn app_source(app_base: &Path, source: Option<&Path>) -> Result<Option<PathBuf>>
 }
 
 async fn connect(url: &str) -> Result<PgPool> {
-    // A direct endpoint, like boot: session advisory locks do not survive
-    // transaction-mode poolers.
+    // A direct endpoint, like boot: `migrate_all_with` refuses transaction-mode
+    // poolers before taking the lock (this eager connect itself is not guarded,
+    // and `status` shares it).
     PgPoolOptions::new()
         .max_connections(5)
         .connect(url)
