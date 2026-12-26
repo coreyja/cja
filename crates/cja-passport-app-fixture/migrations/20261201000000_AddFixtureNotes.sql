@@ -1,0 +1,5 @@
+CREATE TABLE fixture_notes (
+    note_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES passport_users(user_id) ON DELETE CASCADE,
+    body TEXT NOT NULL
+);

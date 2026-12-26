@@ -19,6 +19,9 @@
 //! `#[sqlx::test(migrations = false)]` and calls `cja::db::migrate_all(&pool,
 //! &sqlx::migrate!())` in a test helper. Boot paths should pass the raw
 //! `sqlx::migrate!()` to `cja::db::connect_and_migrate` instead of the static.
+//!
+//! Apps that use cja-passport declare `cja_passport::combined_migrator!()`
+//! instead, which adds its migrations.
 
 #[cfg(feature = "testing")]
 pub mod mock_oauth;

@@ -886,6 +886,7 @@ dependencies = [
  "assert_cmd",
  "assert_fs",
  "cja",
+ "cja-passport-app-fixture",
  "clap",
  "predicates",
  "serde_json",
@@ -986,6 +987,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "cja",
+ "cja-passport",
  "cja-secret",
  "cja-tailnet",
  "http",
@@ -1012,6 +1014,16 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "cja-passport-app-fixture"
+version = "0.0.1"
+dependencies = [
+ "cja",
+ "cja-passport",
+ "sqlx",
+ "tokio",
 ]
 
 [[package]]

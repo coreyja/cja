@@ -2,19 +2,21 @@
 //!
 //! Both commands merge the migrations of the cja revision the app is LOCKED
 //! to (read from disk, never the CLI's own copy) with the app's own, through
-//! the same `cja::db` functions an app's boot path uses.
+//! the same `cja::db` functions an app's boot path uses. Crates such as
+//! cja-passport join the merge when the app enables their `migrations` feature.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use cja::db::{self, ContractError};
+use cja::db::{self, ContractError, MigrationSet};
 use cja::sqlx::migrate::Migrator;
 use cja::sqlx::postgres::PgPoolOptions;
 use cja::sqlx::{self, PgPool};
 
-use crate::locked::{LockedCja, locate_locked_cja};
+use crate::locked::{LockedCja, LockedFrameworkCrate, locate_for_migrate};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -31,6 +33,7 @@ pub struct Args {
 
 struct Prepared {
     locked: LockedCja,
+    framework: Vec<LockedFrameworkCrate>,
     merged: Migrator,
     database_url: String,
 }
@@ -57,7 +60,7 @@ pub fn execute(mode: Mode, args: &Args) -> i32 {
                 return 2;
             }
         };
-        print_provenance(&prepared.locked);
+        print_provenance(&prepared.locked, &prepared.framework);
         let result = match mode {
             Mode::Run => run(&prepared).await,
             Mode::Status => status(&prepared).await,
@@ -72,7 +75,7 @@ pub fn execute(mode: Mode, args: &Args) -> i32 {
     })
 }
 
-fn print_provenance(locked: &LockedCja) {
+fn print_provenance(locked: &LockedCja, framework: &[LockedFrameworkCrate]) {
     println!("locked cja: {}", locked.package_id);
     println!("  path: {}", locked.dir.display());
     println!(
@@ -81,20 +84,44 @@ fn print_provenance(locked: &LockedCja) {
         locked.source.as_deref().unwrap_or("path")
     );
     println!("  this CLI links cja {}", db::CJA_VERSION);
+    let mut not_included = BTreeSet::new();
+    for krate in framework {
+        let name = krate.name;
+        if krate.included {
+            println!("locked {name}: {}", krate.package_id);
+            println!("  path: {}", krate.dir.display());
+            println!(
+                "  version: {} (source: {})",
+                krate.version,
+                krate.source.as_deref().unwrap_or("path")
+            );
+        } else if not_included.insert(name) {
+            println!(
+                "{name}: in the dependency graph, migrations not included (add the \"migrations\" \
+                 feature to the app's own {name} dependency to include them)"
+            );
+        }
+    }
 }
 
 async fn prepare(args: &Args) -> Result<Prepared> {
-    let locked = locate_locked_cja(args.manifest_path.as_deref())?;
+    let (locked, framework) = locate_for_migrate(args.manifest_path.as_deref())?;
     let source = app_source(&locked.app_base, args.source.as_deref())?;
 
-    let cja_dir = locked.dir.join("migrations");
-    let cja_set = Migrator::new(cja_dir.as_path())
-        .await
-        .with_context(|| format!("could not load cja's migrations from {}", cja_dir.display()))?;
+    let cja_set = load_locked_set("cja", &locked.dir).await?;
+    let mut framework_sets = Vec::new();
+    for krate in framework.iter().filter(|krate| krate.included) {
+        framework_sets.push((krate.name, load_locked_set(krate.name, &krate.dir).await?));
+    }
     let app_set = load_app_set(source.as_deref(), &locked.app_base).await?;
-    let merged = db::merge_migrators(&cja_set, &app_set)
+
+    let set = |name, migrator| MigrationSet { name, migrator };
+    let mut sets = vec![set("cja", &cja_set)];
+    sets.extend(framework_sets.iter().map(|(name, m)| set(name, m)));
+    sets.push(set("app", &app_set));
+    let merged = db::merge_migrators(&sets)
         .map_err(|error| anyhow::anyhow!("{error:?}"))
-        .context("could not merge cja's migrations with the app's")?;
+        .context("could not merge the framework's migrations with the app's")?;
 
     let database_url = match args.database_url.clone() {
         Some(url) => url,
@@ -103,9 +130,18 @@ async fn prepare(args: &Args) -> Result<Prepared> {
     };
     Ok(Prepared {
         locked,
+        framework,
         merged,
         database_url,
     })
+}
+
+/// The migrations a locked crate ships, read from its checkout.
+async fn load_locked_set(name: &str, crate_dir: &Path) -> Result<Migrator> {
+    let dir = crate_dir.join("migrations");
+    Migrator::new(dir.as_path())
+        .await
+        .with_context(|| format!("could not load {name}'s migrations from {}", dir.display()))
 }
 
 /// Both configured paths and `--source` must exist. Only the implicit

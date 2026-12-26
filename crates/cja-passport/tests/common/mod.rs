@@ -194,7 +194,9 @@ impl Fixture {
         let (pool, guard) = cja::testing::test_db::create_test_database("cja_passport_test_")
             .await
             .unwrap();
-        cja_passport::run_migrations(&pool).await.unwrap();
+        cja_passport::migrate_all(&pool, &sqlx::migrate::Migrator::with_migrations(Vec::new()))
+            .await
+            .unwrap();
         let server = MockServer::start_async().await;
         let issuer = issuer_override.unwrap_or_else(|| server.base_url());
         let token_endpoint = token_endpoint.unwrap_or_else(|| format!("{issuer}/token"));

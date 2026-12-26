@@ -183,9 +183,12 @@ async fn unsafe_return_path_and_navigation_redirect() {
 #[tokio::test]
 async fn migrations_replay_and_prune_expired_attempts() {
     let fixture = Fixture::new().await;
-    cja_passport::run_migrations(&fixture.state.pool)
-        .await
-        .unwrap();
+    cja_passport::migrate_all(
+        &fixture.state.pool,
+        &sqlx::migrate::Migrator::with_migrations(Vec::new()),
+    )
+    .await
+    .unwrap();
     let (_, _, _) = fixture.start("/auth/login").await;
     sqlx::query("UPDATE passport_login_attempts SET expires_at = now() - interval '1 second'")
         .execute(&fixture.state.pool)
