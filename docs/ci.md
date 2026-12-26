@@ -63,7 +63,8 @@ jobs:
     name: Cargo Deny
     runs-on: ubuntu-latest
     steps:
-      # checkout, install cargo-binstall, `cargo binstall cargo-deny@0.22.3`,
+      # checkout, install cargo-binstall (retried download, then run),
+      # `cargo binstall --no-confirm cargo-deny@0.22.3`,
       # `cargo deny check bans`
 
   deploy:
@@ -80,6 +81,8 @@ The generated file omits `--locked` everywhere because a fresh scaffold has no `
 ### cargo-deny and `deny.toml`
 
 cargo-deny stays an inline job (four steps) rather than a sixth reusable workflow. The generated `deny.toml` bans EOL TLS stacks (`rustls < 0.23`, `rustls-webpki < 0.103.16`) and allows git sources from the `coreyja` and `coreyja-studio` GitHub organizations. CI runs `cargo deny check bans` only; there is no `[licenses]` section.
+
+The "Install cargo-binstall" step saves the installer script to `$RUNNER_TEMP` and then runs it as a separate command. curl makes the initial download plus up to five retries on any error. The step sets `shell: bash`, which GitHub runs with `-eo pipefail`, so the installer only runs after a successful download, and a download or installer that fails also fails this step.
 
 ## Adopting in an existing repo
 
