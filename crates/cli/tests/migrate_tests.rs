@@ -333,6 +333,7 @@ async fn run_matches_what_a_boot_produces() {
 
     let output = cli(&app, &url_cli, &["migrate", "run"]);
     assert!(output.status.success(), "{}", all(&output));
+    assert!(!all(&output).contains("cja-passport"), "{}", all(&output));
     let app_set = cja::sqlx::migrate::Migrator::new(app.join("migrations"))
         .await
         .unwrap();
@@ -889,4 +890,390 @@ async fn status_reports_session_column_drift() {
     assert_contract(&status, "FAILED");
     assert!(text.contains("sessions.load"), "{text}");
     assert!(text.contains("sessions.lock_flash"), "{text}");
+}
+
+/// The line `cja migrate` prints for an app that has cja-passport in its graph
+/// but doesn't opt in.
+const NOT_INCLUDED: &str = "cja-passport: in the dependency graph, migrations not included";
+/// Connecting here would fail with exit 1, so exit 2 proves nothing tried.
+const UNREACHABLE: &str = "postgres://nobody@127.0.0.1:1/none";
+
+fn passport_migrations_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../cja-passport/migrations")
+}
+
+fn copy_files(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
+/// A stub `cja-passport` with a `migrations` feature and no migration files,
+/// depending on `<root>/cja-stub`.
+fn empty_passport_stub(root: &Path, dir: &str, version: &str) -> PathBuf {
+    let path = root.join(dir);
+    write(
+        &path.join("Cargo.toml"),
+        &format!(
+            "[package]\nname = \"cja-passport\"\nversion = \"{version}\"\nedition = \"2021\"\n\n\
+             [features]\nmigrations = []\n\n[dependencies]\ncja = {{ path = \"../cja-stub\" }}\n"
+        ),
+    );
+    write(&path.join("src/lib.rs"), "");
+    fs::create_dir_all(path.join("migrations")).unwrap();
+    path
+}
+
+/// The same with the real migration files, at `<root>/passport-stub`.
+fn passport_stub(root: &Path) -> PathBuf {
+    let path = empty_passport_stub(root, "passport-stub", "1.0.0");
+    copy_files(&passport_migrations_dir(), &path.join("migrations"));
+    path
+}
+
+/// A package whose manifest continues with `tail` after `[package]`.
+fn package(dir: &Path, name: &str, tail: &str) {
+    write(
+        &dir.join("Cargo.toml"),
+        &format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n{tail}\n"
+        ),
+    );
+    write(&dir.join("src/lib.rs"), "");
+}
+
+/// `<root>/app` using both stubs, locked. `passport_keys` follows the path in
+/// the cja-passport entry.
+fn passport_app(root: &Path, passport_keys: &str) -> PathBuf {
+    let app = root.join("app");
+    package(
+        &app,
+        "fixture-app",
+        &format!(
+            "[dependencies]\ncja = {{ path = \"../cja-stub\" }}\n\
+             cja-passport = {{ path = \"../passport-stub\"{passport_keys} }}"
+        ),
+    );
+    lock(&app);
+    app
+}
+
+const OPTED_IN: &str = ", features = [\"migrations\"]";
+
+fn forward_files(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| !name.ends_with(".down.sql"))
+        .count()
+}
+
+#[track_caller]
+fn assert_line(output: &Output, expected: &str) {
+    assert!(
+        out(output).lines().any(|line| line.trim() == expected),
+        "no line {expected:?} in\n{}",
+        all(output)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passport_app_matches_boot_and_the_test_migrator() {
+    use cja_passport_app_fixture as fixture;
+
+    let manifest =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../cja-passport-app-fixture/Cargo.toml");
+    let manifest = manifest.to_str().unwrap();
+    let elsewhere = TempDir::new().unwrap();
+    let invoke = |url: &str, mode: &str| {
+        cli(
+            elsewhere.path(),
+            url,
+            &["migrate", mode, "--manifest-path", manifest],
+        )
+    };
+
+    let (via_cli, _g1, url_cli) = scratch().await;
+    let run = invoke(&url_cli, "run");
+    assert!(run.status.success(), "{}", all(&run));
+    assert!(out(&run).contains("locked cja-passport: "), "{}", out(&run));
+    assert!(!out(&run).contains(NOT_INCLUDED), "{}", out(&run));
+
+    let (via_boot, _g2, url_boot) = scratch().await;
+    fixture::connect(&url_boot).await.unwrap().close().await;
+    let (via_tests, _g3, _) = scratch().await;
+    fixture::MIGRATOR.run(&via_tests).await.unwrap();
+
+    let schema = fixture::schema_snapshot(&via_cli).await.unwrap();
+    let rows = ledger(&via_cli).await;
+    assert!(table_exists(&via_cli, "fixture_notes").await);
+    for other in [&via_boot, &via_tests] {
+        assert_eq!(fixture::schema_snapshot(other).await.unwrap(), schema);
+        assert_eq!(ledger(other).await, rows);
+    }
+
+    let before = status_snapshot(&via_cli).await;
+    let status = invoke(&url_cli, "status");
+    assert_eq!(status.status.code(), Some(0), "{}", all(&status));
+    let applied = fixture::expected_versions().len();
+    assert_line(&status, &format!("applied: {applied}"));
+    assert_line(&status, "pending: 0");
+    assert_line(&status, "unrelated (sibling) rows ignored: 0");
+    let again = invoke(&url_cli, "run");
+    assert!(again.status.success(), "{}", all(&again));
+    assert_eq!(status_snapshot(&via_cli).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passport_without_the_feature_is_not_applied() {
+    let (pool, _guard, url) = scratch().await;
+    let tmp = TempDir::new().unwrap();
+    full_stub(tmp.path(), "cja-stub");
+    passport_stub(tmp.path());
+    let app = passport_app(tmp.path(), "");
+
+    let run = cli(&app, &url, &["migrate", "run"]);
+    assert!(run.status.success(), "{}", all(&run));
+    assert!(table_exists(&pool, "jobs").await);
+    assert!(!table_exists(&pool, "passport_users").await);
+    assert_eq!(out(&run).matches(NOT_INCLUDED).count(), 1, "{}", out(&run));
+    assert!(!out(&run).contains("locked cja-passport"), "{}", out(&run));
+
+    // A database another tool already migrated: Passport's rows are siblings.
+    let passport = cja::sqlx::migrate::Migrator::new(passport_migrations_dir())
+        .await
+        .unwrap();
+    for m in passport
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration())
+    {
+        cja::sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+             VALUES ($1, $2, true, $3, -1)",
+        )
+        .bind(m.version)
+        .bind(m.description.as_ref())
+        .bind(m.checksum.as_ref())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let status = cli(&app, &url, &["migrate", "status"]);
+    assert_eq!(status.status.code(), Some(0), "{}", all(&status));
+    let cja_files = forward_files(&cja_crate_dir().join("migrations"));
+    assert_line(&status, &format!("applied: {cja_files}"));
+    assert_line(&status, "unrelated (sibling) rows ignored: 3");
+    assert!(out(&status).contains(NOT_INCLUDED), "{}", out(&status));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_library_requesting_the_feature_does_not_opt_the_app_in() {
+    let (pool, _guard, url) = scratch().await;
+    let tmp = TempDir::new().unwrap();
+    full_stub(tmp.path(), "cja-stub");
+    passport_stub(tmp.path());
+    package(
+        &tmp.path().join("library"),
+        "library",
+        "[dependencies]\ncja-passport = { path = \"../passport-stub\", features = [\"migrations\"] }",
+    );
+    let app = tmp.path().join("app");
+    package(
+        &app,
+        "fixture-app",
+        "[dependencies]\ncja = { path = \"../cja-stub\" }\nlibrary = { path = \"../library\" }",
+    );
+    lock(&app);
+
+    let run = cli(&app, &url, &["migrate", "run"]);
+    assert!(run.status.success(), "{}", all(&run));
+    assert!(table_exists(&pool, "jobs").await);
+    assert!(!table_exists(&pool, "passport_users").await);
+    assert!(out(&run).contains(NOT_INCLUDED), "{}", out(&run));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_copies_count_as_the_apps_own_when_opted_out() {
+    let (pool, _guard, url) = scratch().await;
+    let tmp = TempDir::new().unwrap();
+    let stub_dir = full_stub(tmp.path(), "cja-stub");
+    passport_stub(tmp.path());
+    let app = passport_app(tmp.path(), "");
+    copy_files(&passport_migrations_dir(), &app.join("migrations"));
+
+    let run = cli(&app, &url, &["migrate", "run"]);
+    assert!(run.status.success(), "{}", all(&run));
+    assert!(table_exists(&pool, "passport_users").await);
+
+    let status = cli(&app, &url, &["migrate", "status"]);
+    assert_eq!(status.status.code(), Some(0), "{}", all(&status));
+    let applied =
+        forward_files(&stub_dir.join("migrations")) + forward_files(&app.join("migrations"));
+    assert_line(&status, &format!("applied: {applied}"));
+    assert_line(&status, "pending: 0");
+    assert_line(&status, "unrelated (sibling) rows ignored: 0");
+    assert!(out(&status).contains(NOT_INCLUDED), "{}", out(&status));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mixed_workspace_policies_are_refused_until_a_member_is_selected() {
+    let (pool, _guard, url) = scratch().await;
+    let tmp = TempDir::new().unwrap();
+    full_stub(tmp.path(), "cja-stub");
+    passport_stub(tmp.path());
+    let ws = tmp.path().join("ws");
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
+    );
+    app_package(&ws.join("a"), "member-a", "../../cja-stub");
+    package(
+        &ws.join("b"),
+        "member-b",
+        "[dependencies]\ncja = { path = \"../../cja-stub\" }\n\
+         cja-passport = { path = \"../../passport-stub\", features = [\"migrations\"] }",
+    );
+    lock(&ws);
+    let docs = ws.join("docs");
+    fs::create_dir_all(&docs).unwrap();
+
+    for (dir, mode) in [(&ws, "run"), (&ws, "status"), (&docs, "run")] {
+        let output = cli(dir, &url, &["migrate", mode]);
+        assert_eq!(output.status.code(), Some(2), "{}", all(&output));
+        let text = err(&output);
+        for expected in ["member-a", "member-b", "--manifest-path"] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+    }
+    assert_eq!(ledger(&pool).await, Ledger::new());
+    let sync = cli(&ws, &url, &["sync-migrations", "--dry-run"]);
+    assert!(sync.status.success(), "{}", all(&sync));
+
+    let for_a = cli(
+        &ws,
+        &url,
+        &["migrate", "run", "--manifest-path", "a/Cargo.toml"],
+    );
+    assert!(for_a.status.success(), "{}", all(&for_a));
+    assert!(table_exists(&pool, "jobs").await);
+    assert!(!table_exists(&pool, "passport_users").await);
+
+    let (pool_b, _guard_b, url_b) = scratch().await;
+    let for_b = cli(
+        &ws,
+        &url_b,
+        &["migrate", "run", "--manifest-path", "b/Cargo.toml"],
+    );
+    assert!(for_b.status.success(), "{}", all(&for_b));
+    assert!(table_exists(&pool_b, "passport_users").await);
+}
+
+#[test]
+fn undeterminable_opt_ins_are_refused_before_connecting() {
+    let cja = "[dependencies]\ncja = { path = \"../cja-stub\" }\n";
+    let forwarded = format!(
+        "{cja}cja-passport = {{ path = \"../passport-stub\" }}\n\n\
+         [features]\ndefault = [\"cja-passport/migrations\"]"
+    );
+    let target_only = format!(
+        "{cja}\n[target.'cfg(unix)'.dependencies]\n\
+         cja-passport = {{ path = \"../passport-stub\", features = [\"migrations\"] }}"
+    );
+    for (manifest, reason) in [(forwarded, "`default` feature"), (target_only, "cfg(unix)")] {
+        let tmp = TempDir::new().unwrap();
+        full_stub(tmp.path(), "cja-stub");
+        passport_stub(tmp.path());
+        let app = tmp.path().join("app");
+        package(&app, "fixture-app", &manifest);
+        lock(&app);
+        for mode in ["run", "status"] {
+            let output = cli(&app, UNREACHABLE, &["migrate", mode]);
+            assert_eq!(output.status.code(), Some(2), "{}", all(&output));
+            let text = err(&output);
+            assert!(text.contains(reason), "{text}");
+            assert!(text.contains("Declare it directly"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn two_opted_in_passports_do_not_block_sync() {
+    let tmp = TempDir::new().unwrap();
+    full_stub(tmp.path(), "cja-stub");
+    empty_passport_stub(tmp.path(), "passport-one", "1.0.0");
+    empty_passport_stub(tmp.path(), "passport-two", "2.0.0");
+    let app = tmp.path().join("app");
+    package(
+        &app,
+        "fixture-app",
+        "[dependencies]\ncja = { path = \"../cja-stub\" }\n\
+         pp-one = { package = \"cja-passport\", path = \"../passport-one\", features = [\"migrations\"] }\n\
+         pp-two = { package = \"cja-passport\", path = \"../passport-two\", features = [\"migrations\"] }",
+    );
+    lock(&app);
+
+    let run = cli(&app, UNREACHABLE, &["migrate", "run"]);
+    assert_eq!(run.status.code(), Some(2), "{}", all(&run));
+    assert!(
+        err(&run).contains("more than one cja-passport package"),
+        "{}",
+        err(&run)
+    );
+    let sync = cli(&app, UNREACHABLE, &["sync-migrations", "--dry-run"]);
+    assert!(sync.status.success(), "{}", all(&sync));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passport_set_comes_from_the_locked_crate() {
+    let (pool, _guard, url) = scratch().await;
+    let tmp = TempDir::new().unwrap();
+    full_stub(tmp.path(), "cja-stub");
+    let passport = empty_passport_stub(tmp.path(), "passport-stub", "9.9.2");
+    write(
+        &passport.join("migrations/20269999000000_LockedPassport.sql"),
+        "CREATE TABLE locked_passport (id int);",
+    );
+    let app = passport_app(tmp.path(), OPTED_IN);
+
+    let run = cli(&app, &url, &["migrate", "run"]);
+    assert!(run.status.success(), "{}", all(&run));
+    assert_line(&run, "version: 9.9.2 (source: path)");
+    assert!(table_exists(&pool, "locked_passport").await);
+    assert!(
+        !table_exists(&pool, "passport_users").await,
+        "the CLI's own cja-passport set must not apply"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_passport_copies_dedupe_until_one_drifts() {
+    let (pool, _guard, url) = scratch().await;
+    let tmp = TempDir::new().unwrap();
+    full_stub(tmp.path(), "cja-stub");
+    passport_stub(tmp.path());
+    let app = passport_app(tmp.path(), OPTED_IN);
+    copy_files(&passport_migrations_dir(), &app.join("migrations"));
+    let copy = app.join("migrations/20261119000001_CreatePassportUsersAndSessions.up.sql");
+    let original = fs::read_to_string(&copy).unwrap();
+
+    fs::write(&copy, format!("{original}-- edited\n")).unwrap();
+    for mode in ["run", "status"] {
+        let output = cli(&app, &url, &["migrate", mode]);
+        assert_eq!(output.status.code(), Some(2), "{}", all(&output));
+        let text = err(&output);
+        assert!(
+            text.contains("version 20261119000001 conflicts: cja-passport has"),
+            "{text}"
+        );
+    }
+    assert_eq!(ledger(&pool).await, Ledger::new());
+
+    fs::write(&copy, original).unwrap();
+    let run = cli(&app, &url, &["migrate", "run"]);
+    assert!(run.status.success(), "{}", all(&run));
+    let expected = forward_files(&cja_crate_dir().join("migrations"))
+        + forward_files(&passport_migrations_dir());
+    assert_eq!(ledger(&pool).await.len(), expected);
 }
