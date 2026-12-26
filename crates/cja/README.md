@@ -749,6 +749,9 @@ endpoint.
 For `#[sqlx::test]`, declare `cja::combined_migrator!();` in your lib crate and
 use `#[sqlx::test(migrator = "crate::MIGRATOR")]` (see `cja::testing`).
 
+Apps that use cja-passport call `cja_passport::connect_and_migrate`,
+`migrate_all` and `combined_migrator!` instead, which add its migrations.
+
 ### Schema contract: `cja::db::check_schema()`
 
 Every statement cja runs against its tables is defined once (`cja::contract`);

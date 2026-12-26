@@ -16,22 +16,53 @@ The routes are fixed:
 - `GET /auth/native/start?redirect_uri=scheme://callback` — starts iOS OIDC
 - `POST /auth/native/exchange` with `{"code":"..."}` — exchanges one handoff code
 
-At boot, build the pool yourself against a **direct** (non-pooler) endpoint,
-run `cja_passport::run_migrations(&pool)` (it runs cja core, then passport),
-then run `cja::db::migrate_all(&pool, &sqlx::migrate!())` for the app set.
-App migrations may reference passport tables (for example an FK to
-`passport_users`), so passport's tables must exist first.
-`cja::db::connect_and_migrate` is for apps without passport — it migrates the
-app set before anything else could run.
+Enable the `migrations` feature on the app's own dependency, then boot through
+`cja_passport::connect_and_migrate` with a **direct** (non-pooler) endpoint:
+
+```toml
+[dependencies]
+cja-passport = { git = "https://github.com/coreyja/cja", features = ["migrations"] }
+```
 
 ```rust,ignore
-let pool = sqlx::postgres::PgPoolOptions::new()
-    .max_connections(5)
-    .connect(&url) // a direct endpoint, not a transaction-mode pooler
-    .await?;
-cja_passport::run_migrations(&pool).await?;
-cja::db::migrate_all(&pool, &sqlx::migrate!()).await?;
+let pool = cja_passport::connect_and_migrate(&url, &sqlx::migrate!()).await?;
+// or, with a pool you already own:
+cja_passport::migrate_all(&pool, &sqlx::migrate!()).await?;
 ```
+
+This merges cja's, cja-passport's and the app's migrations into one set and
+applies it in version order. App migrations may reference passport tables (for
+example an FK to `passport_users`) as long as their version is later than
+passport's (`20261119000003`). `cja::db::connect_and_migrate` is for apps
+without passport.
+
+For `#[sqlx::test]`, declare `cja_passport::combined_migrator!();` in the lib
+crate and use `#[sqlx::test(migrator = "crate::MIGRATOR")]`.
+
+Calling any of these entry points requires the feature on the app's **own**
+cja-passport dependency, in an unconditional `[dependencies]` entry. If a
+library in the same build enables it, the code compiles without that, but
+`cja migrate` reads only the app's entry and would leave passport's tables out.
+See [the migrations guide](../../docs/migrations.md#9-the-cja-migrate-cli).
+
+### Upgrading from `run_migrations`
+
+`cja_passport::run_migrations` is gone. At the next cja bump:
+
+1. Add `migrations` to the features of the app's cja-passport dependency.
+2. Replace `cja_passport::run_migrations(&pool)` followed by
+   `cja::db::migrate_all(&pool, &sqlx::migrate!())` with
+   `cja_passport::migrate_all(&pool, &sqlx::migrate!())`.
+3. Replace `cja::combined_migrator!()` with
+   `cja_passport::combined_migrator!()`, and drop `run_migrations` calls from
+   tests that use `MIGRATOR`.
+4. Upgrade the `cja` CLI wherever it runs (CI included) to the same revision.
+5. Optionally delete copies of cja's or cja-passport's files from the app's
+   `migrations/`. Run `cja migrate run` against an empty database first.
+
+Do steps 1 and 2 together. The feature alone makes `cja migrate` create passport
+tables that boot doesn't. Databases that already have passport's rows get no DDL
+and no ledger changes.
 
 Schedule `prune_auth_artifacts(&pool)` alongside `cja::server::session::prune`;
 each request enforces attempt and handoff expiration independently of the
@@ -119,10 +150,11 @@ and later bearer refresh contact the IdP through the selected transport.
    with the root `passport_router`, and the old `CurrentUser` /
    `OptionalUser` imports with cja-passport's equivalents.
 2. Remove passkey assets, JavaScript, registration and challenge routes, and
-   passkey migrations from the consuming app. Run
-   `cja_passport::run_migrations(&pool)` (core, then passport), then
-   `cja::db::migrate_all(&pool, &sqlx::migrate!())` for the app set. Remove
-   per-app sign-in-link and shared-token routes as each app migrates.
+   passkey migrations from the consuming app. Enable the `migrations` feature
+   and boot through `cja_passport::connect_and_migrate` or
+   `cja_passport::migrate_all` (see [Setup](#setup)). A cleanup that drops a
+   legacy `sessions.user_id` needs a version earlier than cja's
+   `20261219120000`, which adds its own column of that name. Remove per-app sign-in-link and shared-token routes as each app migrates.
 3. Explicitly map legacy local users to `(issuer, subject)` after verifying
    the Tailscale user ID. Do not infer this mapping from email.
 4. Change native clients to the backend handoff above. Use a stable cookie key
@@ -159,7 +191,7 @@ async fn mcp_handler(cja_passport::McpUser(user): cja_passport::McpUser) {
 }
 ```
 
-`run_migrations` creates the `passport_oauth_*` tables. Schedule
+cja-passport's migrations create the `passport_oauth_*` tables. Schedule
 `prune_auth_artifacts` for expired transactions, pending decisions, tokens,
 grants, and unused clients. Registration is limited to 30 requests per process
 per minute and 1,000 clients globally by default. The cap prunes unreferenced

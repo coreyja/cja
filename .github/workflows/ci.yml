@@ -67,6 +67,8 @@ jobs:
         run: |
           cargo check --locked -p cja-passport --lib
           cargo check --locked -p cja-passport --lib --features tailnet
+          cargo check --locked -p cja-passport --lib --features migrations
+          cargo clippy --locked -p cja-passport --lib -- -D warnings
           cargo check --locked -p cja-secret --lib
 
   # cja-llm's self dev-dependency turns on `testing`, so every `--all-targets`

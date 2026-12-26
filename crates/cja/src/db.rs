@@ -14,20 +14,25 @@
 //!
 //! `crates/cja/migrations/` is the only source of truth. [`combined_migrator`]
 //! merges cja's embedded set with the app's into ONE `Migrator` with one
-//! deterministic version ordering ([`merge_migrators`] does the same for an
-//! explicit cja set, and [`migrate_all_with`] applies an already-merged one;
-//! `cja migrate run` uses both with the cja revision the app's lockfile pins):
+//! deterministic version ordering. [`combined_migrator_with`] adds the sets of
+//! other framework crates, [`merge_migrators`] does the same for any explicit
+//! list of sets, and [`migrate_all_with`] applies an already-merged one
+//! (`cja migrate run` uses the last two with the cja revision the app's
+//! lockfile pins). Apps that sign people in with cja-passport boot through
+//! `cja_passport::connect_and_migrate`, which adds Passport's set. The rules:
 //!
-//! - Entries are grouped by version. Each side may contribute at most one
+//! - Entries are grouped by version. Each set may contribute at most one
 //!   forward migration (`Simple` / `ReversibleUp`) and at most one down
-//!   migration (`ReversibleDown`) per version; two from one side is an error.
-//! - A forward (or down) migration present on both sides must have an equal
-//!   checksum — identical vendored copies are deduplicated (cja's entry wins);
-//!   differing copies are rejected before any database contact.
-//! - A down migration without a forward at the same version is rejected.
+//!   migration (`ReversibleDown`) per version; two from one set is an error.
+//! - A forward (or down) migration present in more than one set must have an
+//!   equal checksum everywhere — identical vendored copies are deduplicated
+//!   (the earliest set's entry wins; cja's comes first); differing copies are
+//!   rejected before any database contact.
+//! - A down migration without a forward at the same version in the merged
+//!   result is rejected.
 //! - `ignore_missing` is on, so unrelated rows in `_sqlx_migrations` (sibling
-//!   crates such as `cja-passport`) are tolerated.
-//! - The app migrator must use the default `_sqlx_migrations` table and no
+//!   crates such as `cja-llm`) are tolerated.
+//! - Every set must use the default `_sqlx_migrations` table and no
 //!   `create_schemas`.
 //!
 //! sqlx bump checklist: re-verify the doc-hidden `Migrator::table_name` and
@@ -103,7 +108,13 @@ pub use crate::contract::{
 
 const MIGRATION_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-type Pair = (Option<Migration>, Option<Migration>);
+/// One named source of migrations taking part in a merge.
+#[derive(Debug, Clone, Copy)]
+pub struct MigrationSet<'a> {
+    /// Used in conflict errors, e.g. `cja`, `cja-passport`, `app`.
+    pub name: &'a str,
+    pub migrator: &'a Migrator,
+}
 
 fn describe(m: &Migration) -> String {
     format!("{} ({:?})", m.description, m.migration_type)
@@ -112,102 +123,115 @@ fn describe(m: &Migration) -> String {
 /// Merge cja's embedded migrations with `app`'s into one migrator.
 ///
 /// Pure and synchronous: conflicts are rejected before any database contact.
-/// See the module docs for the merge contract.
+/// See the module docs for the merge contract. Apps that use cja-passport call
+/// `cja_passport::combined_migrator` instead.
+///
+/// # Errors
+///
+/// Same as [`merge_migrators`].
+pub fn combined_migrator(app: &Migrator) -> crate::Result<Migrator> {
+    combined_migrator_with(&[], app)
+}
+
+/// Merge cja's embedded migrations, the sets of other framework crates and
+/// `app`'s, in that order, into one migrator.
+///
+/// For crates that ship migrations next to cja's (cja-passport) and wrap this
+/// with their own embedded set.
+///
+/// # Errors
+///
+/// Same as [`merge_migrators`].
+pub fn combined_migrator_with(
+    framework: &[MigrationSet<'_>],
+    app: &Migrator,
+) -> crate::Result<Migrator> {
+    let cja = sqlx::migrate!("./migrations");
+    let mut sets = vec![MigrationSet {
+        name: "cja",
+        migrator: &cja,
+    }];
+    sets.extend_from_slice(framework);
+    sets.push(MigrationSet {
+        name: "app",
+        migrator: app,
+    });
+    merge_migrators(&sets)
+}
+
+/// Merge explicit migration sets, in order, into one migrator.
+///
+/// [`combined_migrator`] is this with cja's embedded set first. The
+/// `cja migrate` CLI passes the sets it read from the app's locked checkouts;
+/// tests may pass fixtures. See the module docs for the merge contract.
 ///
 /// # Errors
 ///
 /// Returns an error for a non-default tracking table, `create_schemas`, two
-/// forward (or two down) migrations from one side at one version, differing
+/// forward (or two down) migrations from one set at one version, differing
 /// copies of the same version, or a down migration with no forward.
-pub fn combined_migrator(app: &Migrator) -> crate::Result<Migrator> {
-    merge_migrators(&sqlx::migrate!("./migrations"), app)
-}
+pub fn merge_migrators(sets: &[MigrationSet<'_>]) -> crate::Result<Migrator> {
+    // Version -> the supplying set's name and its entry.
+    let mut forward: BTreeMap<i64, (&str, &Migration)> = BTreeMap::new();
+    let mut down: BTreeMap<i64, (&str, &Migration)> = BTreeMap::new();
 
-/// Merge an explicit cja migration set with `app`'s into one migrator.
-///
-/// [`combined_migrator`] is this with cja's embedded set. The `cja migrate`
-/// CLI passes the set it read from the app's locked cja checkout; tests may
-/// pass fixtures. Same merge contract as [`combined_migrator`].
-///
-/// # Errors
-///
-/// Same as [`combined_migrator`].
-pub fn merge_migrators(cja_set: &Migrator, app: &Migrator) -> crate::Result<Migrator> {
-    if app.table_name != "_sqlx_migrations" {
-        bail!(
-            "app migrator uses tracking table {:?}; cja requires `_sqlx_migrations`",
-            app.table_name
-        );
-    }
-    if !app.create_schemas.is_empty() {
-        bail!("app migrator sets create_schemas, which cja's combined migrator does not support");
-    }
+    for MigrationSet { name, migrator } in sets {
+        if migrator.table_name != "_sqlx_migrations" {
+            bail!(
+                "{name} migrator uses tracking table {:?}; cja requires `_sqlx_migrations`",
+                migrator.table_name
+            );
+        }
+        if !migrator.create_schemas.is_empty() {
+            bail!(
+                "{name} migrator sets create_schemas, which cja's combined migrator does not support"
+            );
+        }
 
-    let mut forward: BTreeMap<i64, Pair> = BTreeMap::new();
-    let mut down: BTreeMap<i64, Pair> = BTreeMap::new();
-
-    for (is_app, set) in [(false, cja_set), (true, app)] {
-        for m in set.iter() {
-            let map = if m.migration_type.is_down_migration() {
-                &mut down
+        let mut seen_forward: BTreeMap<i64, &Migration> = BTreeMap::new();
+        let mut seen_down: BTreeMap<i64, &Migration> = BTreeMap::new();
+        for m in migrator.iter() {
+            let version = m.version;
+            let (direction, seen, merged) = if m.migration_type.is_down_migration() {
+                ("down", &mut seen_down, &mut down)
             } else {
-                &mut forward
+                ("forward", &mut seen_forward, &mut forward)
             };
-            let entry = map.entry(m.version).or_default();
-            let slot = if is_app { &mut entry.1 } else { &mut entry.0 };
-            if let Some(existing) = slot {
+            if let Some(existing) = seen.insert(version, m) {
                 bail!(
-                    "two {} migrations at version {} from the {} migration set: {} and {}",
-                    if m.migration_type.is_down_migration() {
-                        "down"
-                    } else {
-                        "forward"
-                    },
-                    m.version,
-                    if is_app { "app" } else { "cja" },
+                    "two {direction} migrations at version {version} from the {name} migration \
+                     set: {} and {}",
                     describe(existing),
                     describe(m),
                 );
             }
-            *slot = Some(m.clone());
+            match merged.get(&version) {
+                Some((first, existing)) if existing.checksum != m.checksum => bail!(
+                    "migration version {version} conflicts: {first} has {} but {name} has {} with \
+                     different SQL",
+                    describe(existing),
+                    describe(m),
+                ),
+                Some(_) => {}
+                None => {
+                    merged.insert(version, (name, m));
+                }
+            }
         }
     }
 
-    let mut merged = Vec::new();
-    let mut forward_versions = Vec::new();
-    for (version, (c, a)) in forward {
-        forward_versions.push(version);
-        merged.push(pick(version, c, a)?);
-    }
-    for (version, (c, a)) in down {
-        if !forward_versions.contains(&version) {
-            bail!(
-                "unpaired down migration at version {version}: no forward migration at that version"
-            );
-        }
-        merged.push(pick(version, c, a)?);
+    if let Some(version) = down.keys().find(|v| !forward.contains_key(v)) {
+        bail!("unpaired down migration at version {version}: no forward migration at that version");
     }
 
+    let merged = forward
+        .into_values()
+        .chain(down.into_values())
+        .map(|(_, m)| m.clone())
+        .collect();
     let mut migrator = Migrator::with_migrations(merged);
     migrator.set_ignore_missing(true);
     Ok(migrator)
-}
-
-fn pick(version: i64, cja: Option<Migration>, app: Option<Migration>) -> crate::Result<Migration> {
-    match (cja, app) {
-        (Some(c), Some(a)) => {
-            if c.checksum != a.checksum {
-                bail!(
-                    "migration version {version} conflicts: cja has {} but the app has {} with different SQL",
-                    describe(&c),
-                    describe(&a),
-                );
-            }
-            Ok(c)
-        }
-        (Some(m), None) | (None, Some(m)) => Ok(m),
-        (None, None) => Err(eyre!("empty migration slot at version {version}")),
-    }
 }
 
 /// Declare a `pub static MIGRATOR` merging the invoking crate's
@@ -216,7 +240,8 @@ fn pick(version: i64, cja: Option<Migration>, app: Option<Migration>) -> crate::
 /// `combined_migrator!(NAME)` picks another static name. Reserved for tests:
 /// boot paths pass the raw `sqlx::migrate!()` to [`connect_and_migrate`] /
 /// [`migrate_all`] so conflicts surface as `Err` rather than a panic in a
-/// static. The macro must live in a lib target.
+/// static. The macro must live in a lib target. Apps that use cja-passport
+/// declare `cja_passport::combined_migrator!()` instead.
 #[macro_export]
 macro_rules! combined_migrator {
     ($name:ident) => {
@@ -454,7 +479,7 @@ async fn log_pending(conn: &mut sqlx::PgConnection, migrator: &Migrator) {
 /// using `SQLx`'s built-in advisory locking for safe concurrent startup.
 ///
 /// Tolerates foreign rows in `_sqlx_migrations` (your app's own migrations,
-/// or those of sibling crates like `cja-passport`), so this composes with
+/// or those of sibling crates like `cja-llm`), so this composes with
 /// other migrators over the same table — see the module-level docs
 /// ("The merged migrator").
 ///
@@ -483,8 +508,8 @@ mod tests {
     use sqlx::postgres::PgConnectOptions;
 
     use super::{
-        MIGRATION_LOCK_ID, combined_migrator, is_neon_pooler_host, refuse_known_pooler,
-        verify_lock_owner,
+        MIGRATION_LOCK_ID, MigrationSet, combined_migrator, combined_migrator_with,
+        is_neon_pooler_host, merge_migrators, refuse_known_pooler, verify_lock_owner,
     };
 
     const ADD_JOBS: i64 = 20_231_210_151_519;
@@ -590,6 +615,76 @@ mod tests {
         ]);
         let err = combined_migrator(&app).unwrap_err().to_string();
         assert!(err.contains("two forward migrations"), "{err}");
+    }
+
+    fn set<'a>(name: &'a str, migrator: &'a Migrator) -> MigrationSet<'a> {
+        MigrationSet { name, migrator }
+    }
+
+    #[test]
+    fn identical_version_in_three_sets_keeps_the_first_sets_entry() {
+        let named = |description: &'static str| {
+            Migrator::with_migrations(vec![Migration::new(
+                7,
+                description.into(),
+                MigrationType::Simple,
+                "SELECT 7;".into_sql_str(),
+                false,
+            )])
+        };
+        let (one, two, three) = (named("one"), named("two"), named("three"));
+        let merged =
+            merge_migrators(&[set("cja", &one), set("mid", &two), set("app", &three)]).unwrap();
+        let descriptions: Vec<&str> = merged.iter().map(|m| m.description.as_ref()).collect();
+        assert_eq!(descriptions, ["one"]);
+    }
+
+    #[test]
+    fn conflict_between_later_sets_names_both_sets_and_the_version() {
+        let mid = Migrator::with_migrations(vec![mig(77, MigrationType::Simple, "SELECT 1;")]);
+        let app = Migrator::with_migrations(vec![mig(77, MigrationType::Simple, "SELECT 2;")]);
+        let err = combined_migrator_with(&[set("mid-crate", &mid)], &app)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("migration version 77 conflicts: mid-crate has"),
+            "{err}"
+        );
+        assert!(err.contains("but app has"), "{err}");
+        assert!(!err.contains("cja has"), "{err}");
+    }
+
+    #[test]
+    fn app_down_for_a_framework_forward_is_accepted() {
+        let mid = Migrator::with_migrations(vec![mig(77, MigrationType::Simple, "SELECT 1;")]);
+        let app =
+            Migrator::with_migrations(vec![mig(77, MigrationType::ReversibleDown, "SELECT 2;")]);
+        let merged = combined_migrator_with(&[set("mid-crate", &mid)], &app).unwrap();
+        let kinds: Vec<MigrationType> = merged
+            .iter()
+            .filter(|m| m.version == 77)
+            .map(|m| m.migration_type)
+            .collect();
+        assert_eq!(
+            kinds,
+            [MigrationType::Simple, MigrationType::ReversibleDown]
+        );
+    }
+
+    #[test]
+    fn duplicate_forward_in_a_middle_set_names_that_set() {
+        let mid = Migrator::with_migrations(vec![
+            mig(77, MigrationType::Simple, "SELECT 1;"),
+            mig(77, MigrationType::ReversibleUp, "SELECT 1;"),
+        ]);
+        let app = Migrator::with_migrations(vec![]);
+        let err = combined_migrator_with(&[set("mid-crate", &mid)], &app)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("two forward migrations at version 77 from the mid-crate migration set"),
+            "{err}"
+        );
     }
 
     #[test]

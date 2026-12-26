@@ -5,6 +5,7 @@ of hand-rolling `setup_db_pool`, and stop vendoring cja's framework migrations.
 
 This guide is the reference for the `cja::db` API (`connect_and_migrate`,
 `migrate_all`, `combined_migrator`, `combined_migrator!`, `MIGRATION_LOCK_ID`).
+cja-passport has the same entry points for apps that also apply its migrations.
 **No production writes happen as part of cja changes**: every ledger rewrite
 below is executed per app by DEV-1354 after rehearsing twice on a disposable
 copy.
@@ -12,23 +13,28 @@ copy.
 ## 1. The model
 
 `combined_migrator(app)` merges cja's embedded `crates/cja/migrations/` with
-the app's own set into ONE migrator:
+the app's own set into ONE migrator. Apps that use cja-passport call
+`cja_passport::combined_migrator(app)`, which merges three sets: cja's,
+cja-passport's and the app's. The rules are the same for any number of sets:
 
-- Entries are grouped by version. Each side (cja, app) may contribute at most
-  one forward migration (`Simple`/`ReversibleUp`) and at most one down
-  migration (`ReversibleDown`) per version. Two from one side is an error even
-  with equal SQL.
-- A forward (or down) migration present on both sides must have equal
-  checksums: identical copies are deduplicated (cja's entry wins, so an app
-  `Simple` copy of cja's `ReversibleUp` dedupes into cja's pair). Unequal
-  copies are rejected before any database contact, naming the version.
-- A down migration with no forward at its version is rejected.
-- One deterministic ordering: ascending version.
+- Entries are grouped by version. Each set may contribute at most one forward
+  migration (`Simple`/`ReversibleUp`) and at most one down migration
+  (`ReversibleDown`) per version. Two from one set is an error even with equal
+  SQL.
+- A forward (or down) migration present in more than one set must have equal
+  checksums: identical copies are deduplicated (the framework's entry wins, so
+  an app `Simple` copy of cja's `ReversibleUp` dedupes into cja's pair).
+  Unequal copies are rejected before any database contact, naming both sets and
+  the version.
+- A down migration with no forward at its version in any set is rejected.
+- One deterministic ordering across all sets: ascending version. An app
+  migration can reference a cja or cja-passport table (a foreign key to
+  `passport_users`, for example) as long as its version is later than the
+  migration that creates the table.
 - `ignore_missing` is on, so unrelated rows in `_sqlx_migrations` (siblings
-  such as `cja-passport`) are tolerated. Sibling crates run their own
-  migrations **before** `migrate_all` — see
-  `crates/cja-passport/README.md` for the passport boot order.
-- The app migrator must use the default `_sqlx_migrations` table and no
+  such as `cja-llm`) are tolerated. cja-llm still runs its own migrations as a
+  separate step; see `crates/cja-llm/README.md`.
+- Every set must use the default `_sqlx_migrations` table and no
   `create_schemas`.
 
 `migrate_all` then takes the boot lock (section 6), **validates applied
@@ -58,6 +64,20 @@ Use `cja::db::migrate_all(&pool, &sqlx::migrate!())` when you already own a
 pool. Pass the RAW app migrator, not a combined one. Framework-only apps
 (no migrations of their own) can stay on `cja::db::run_migrations`.
 
+Apps that use cja-passport enable its `migrations` feature and call the
+cja-passport versions instead. Section 9 explains why the feature must be on the
+app's own dependency entry.
+
+```toml
+cja-passport = { git = "https://github.com/coreyja/cja", features = ["migrations"] }
+```
+
+```rust
+let pool = cja_passport::connect_and_migrate(&url, &sqlx::migrate!()).await?;
+// or, with a pool you already own:
+cja_passport::migrate_all(&pool, &sqlx::migrate!()).await?;
+```
+
 Point the URL at a **direct** Postgres endpoint (see section 6).
 
 ## 3. Test adoption
@@ -78,13 +98,20 @@ The macro must live in a lib target. A bin-only app uses
 helper. The static panics on a merge conflict, so it is for tests only; boot
 paths use the `Result`-returning functions.
 
+A cja-passport app (with the `migrations` feature) declares
+`cja_passport::combined_migrator!();` instead. It emits the same `MIGRATOR`
+static, with Passport's tables included.
+
 ## 4. Deleting vendored copies
 
 Byte-identical copies (bookworm, eyes, formchat, hookstream, prn, shop)
 may be deleted immediately or kept: the merge deduplicates both. Delete the
 copies in the same PR that adopts `connect_and_migrate` and
 `combined_migrator!`; nothing about the ledger changes, because versions are
-unchanged.
+unchanged. The same goes for copies of cja-passport's migrations in an app that
+adopts the cja-passport entry points. First apply the merged set to an empty
+database: an existing one already has the tables and can't show that one is
+missing.
 
 ### Arena exception
 
@@ -310,7 +337,7 @@ no longer need `sqlx migrate run`. `sqlx migrate add` and `cargo sqlx prepare`
 keep working as before.
 
 ```bash
-cja migrate run     # apply cja's migrations (locked revision) + the app's, as one set
+cja migrate run     # apply cja's (locked revision) + the app's migrations as one set, plus cja-passport's if opted in
 cja migrate status  # read-only: pending/applied/drifted/dirty + schema contract
 ```
 
@@ -321,18 +348,52 @@ the default `migrations/` directory, set `migrations-dir = "./ddl"` under
 required by `sqlx::migrate!()`.
 `--source <DIR>` overrides that path and resolves relative to the current
 directory. If the default `migrations/` directory is absent and no path is
-configured, the CLI applies only cja's migrations.
+configured, the CLI applies only the framework's migrations.
 
 **Locked-revision discovery.** The CLI never embeds cja's migrations. It runs
 `cargo metadata --locked`, walks the resolved dependency graph from the selected
 app package and reads `migrations/` from that cja checkout, so the installed CLI
-version does not matter. A missing or stale `Cargo.lock` is an error (exit 2),
+version does not affect which cja migrations run. It does matter for
+cja-passport: CLIs older than the `migrations` feature ignore Passport, and an
+app migration that references its tables then fails on a fresh database. Upgrade
+the CLI together with the cja pin. A missing or stale `Cargo.lock` is an error (exit 2),
 never an unlocked fallback. In a workspace: `--manifest-path` selects a package;
 otherwise the package whose directory is the current directory; otherwise every
 member (a virtual root uses one shared directory at the workspace root).
 If the selected members reach more than one distinct cja package, the CLI lists
 the candidates and refuses; rerun with `--manifest-path` or from the member's
 directory. `cja sync-migrations` uses the same discovery.
+
+**cja-passport's migrations are opt-in.** The CLI adds them to the merged set,
+from the locked checkout, when the app enables the crate's `migrations` feature.
+That is the same feature the boot and test entry points need. Enable it on an
+unconditional `[dependencies]` entry of the selected package (a
+`workspace = true` entry is fine):
+
+```toml
+[dependencies]
+cja-passport = { git = "https://github.com/coreyja/cja", features = ["migrations"] }
+```
+
+- Only the selected package's own entry counts. A library that requests the
+  feature doesn't opt the app in, even though Cargo then compiles the entry
+  points for the whole build.
+- With cja-passport in the graph but no opt-in, its migrations are left out and
+  the CLI prints `cja-passport: in the dependency graph, migrations not
+  included`. Copies in the app's own `migrations/` still count as the app's
+  migrations and are reported as applied. Without copies, existing Passport
+  ledger rows are unrelated sibling rows.
+- The CLI can't know which build boots, so it refuses a `migrations` feature
+  that is only on an optional or `[target.…]` entry, or that the app forwards
+  from its own `[features]` (`auth = ["cja-passport/migrations"]`), unless the
+  dependency also declares it unconditionally. It also refuses two different
+  cja-passport packages that both have it enabled.
+- When no single package is selected, the workspace members that use cja must
+  agree. If some opt in and others don't, the CLI lists both groups and
+  refuses until `--manifest-path` (or the member's directory) selects one.
+
+These refusals exit 2 before connecting. `cja sync-migrations` copies only
+cja's files and is not affected by any of this.
 
 **`status` is strictly read-only**: no advisory lock, no DDL, no ledger writes.
 It reports pending versions, checksum drift, successful unrelated (sibling)

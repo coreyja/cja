@@ -8,7 +8,8 @@
 use std::time::{Duration, Instant};
 
 use cja::db::{
-    MIGRATION_LOCK_ID, connect_and_migrate, merge_migrators, migrate_all, migrate_all_with,
+    MIGRATION_LOCK_ID, MigrationSet, connect_and_migrate, merge_migrators, migrate_all,
+    migrate_all_with,
 };
 use sqlx::SqlSafeStr as _;
 use sqlx::migrate::{Migration, MigrationType, Migrator};
@@ -19,6 +20,19 @@ const CJA_VERSION_COUNT: i64 = 10;
 
 fn app_fixture() -> Migrator {
     sqlx::migrate!("./tests/fixtures/app_migrations")
+}
+
+fn merge_cja_and_app(cja: &Migrator, app: &Migrator) -> cja::Result<Migrator> {
+    merge_migrators(&[
+        MigrationSet {
+            name: "cja",
+            migrator: cja,
+        },
+        MigrationSet {
+            name: "app",
+            migrator: app,
+        },
+    ])
 }
 
 async fn test_db() -> (PgPool, cja::testing::test_db::TestDatabaseGuard) {
@@ -489,7 +503,7 @@ async fn migrate_all_with_a_merged_set_matches_migrate_all() {
     migrate_all(&via_all, &app_fixture()).await.unwrap();
 
     let (via_with, _guard_b) = test_db().await;
-    let merged = merge_migrators(&sqlx::migrate!("./migrations"), &app_fixture()).unwrap();
+    let merged = merge_cja_and_app(&sqlx::migrate!("./migrations"), &app_fixture()).unwrap();
     migrate_all_with(&via_with, &merged).await.unwrap();
 
     let ledger = |pool: PgPool| async move {
@@ -529,7 +543,7 @@ async fn merge_migrators_rejects_a_conflict_without_a_database() {
         "CREATE TABLE not_jobs (id INT);".into_sql_str(),
         false,
     )]);
-    let err = merge_migrators(&sqlx::migrate!("./migrations"), &app)
+    let err = merge_cja_and_app(&sqlx::migrate!("./migrations"), &app)
         .unwrap_err()
         .to_string();
     assert!(err.contains("conflicts"), "{err}");
@@ -546,7 +560,7 @@ async fn merge_migrators_uses_the_supplied_cja_set() {
         "CREATE TABLE fixture_locked (id INT);".into_sql_str(),
         false,
     )]);
-    let merged = merge_migrators(&only_one, &app_fixture()).unwrap();
+    let merged = merge_cja_and_app(&only_one, &app_fixture()).unwrap();
     let got: Vec<i64> = merged.iter().map(|m| m.version).collect();
     assert_eq!(got, vec![20_269_999_000_000, 20_271_108_000_001]);
 }
@@ -849,7 +863,7 @@ mod pgbouncer {
             );
 
             let migrator =
-                merge_migrators(&sqlx::migrate!("./migrations"), &app_fixture()).unwrap();
+                merge_cja_and_app(&sqlx::migrate!("./migrations"), &app_fixture()).unwrap();
             let err = migrate_all_with(&pooled, &migrator).await.unwrap_err();
             let err = format!("{err:#}");
             assert!(err.contains("use the direct endpoint"), "{err}");

@@ -1,0 +1,17 @@
+[package]
+name = "cja-passport-app-fixture"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "An app shaped like a cja-passport consumer: its migrations reference passport_users, and boot, the test migrator and `cja migrate` must build the same schema"
+
+[dependencies]
+cja = { path = "../cja", default-features = false, features = ["postgres"] }
+cja-passport = { path = "../cja-passport", features = ["migrations"] }
+sqlx.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true
