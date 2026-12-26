@@ -1455,7 +1455,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Install cargo-binstall
-        run: curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+        shell: bash
+        run: |-
+          curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --output "$RUNNER_TEMP/install-cargo-binstall.sh" https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh
+          bash "$RUNNER_TEMP/install-cargo-binstall.sh"
       - name: Install cargo-deny
         # Pinned: an unpinned `cargo binstall <tool>` resolves "latest"
         # at build time and has broken CI/Docker builds the day a new
