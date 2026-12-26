@@ -4,6 +4,7 @@
 //! dependency, no deps) stands in for the app's locked cja, plus fixture app
 //! packages with a `Cargo.lock` from `cargo generate-lockfile --offline`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -962,12 +963,38 @@ fn passport_app(root: &Path, passport_keys: &str) -> PathBuf {
 
 const OPTED_IN: &str = ", features = [\"migrations\"]";
 
-fn forward_files(dir: &Path) -> usize {
+/// The forward versions in a raw migration directory, read from file names.
+fn forward_versions(dir: &Path) -> BTreeSet<i64> {
     fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .filter(|name| !name.ends_with(".down.sql"))
-        .count()
+        .map(|name| name.split_once('_').unwrap().0.parse().unwrap())
+        .collect()
+}
+
+/// The versions `cja migrate status` lists under its `pending:` count.
+fn pending_versions(output: &Output) -> BTreeSet<i64> {
+    out(output)
+        .lines()
+        .skip_while(|line| !line.starts_with("  pending: "))
+        .skip(1)
+        .map_while(|line| line.strip_prefix("    "))
+        .map(|line| line.split_once(' ').unwrap().0.parse().unwrap())
+        .collect()
+}
+
+/// The output says exactly one thing about cja-passport: that its locked set
+/// is included, or that it isn't.
+#[track_caller]
+fn assert_passport_included(output: &Output, included: bool) {
+    let text = out(output);
+    let counts = (
+        text.matches("locked cja-passport: ").count(),
+        text.matches(NOT_INCLUDED).count(),
+    );
+    let expected = if included { (1, 0) } else { (0, 1) };
+    assert_eq!(counts, expected, "{}", all(output));
 }
 
 #[track_caller]
@@ -998,8 +1025,7 @@ async fn passport_app_matches_boot_and_the_test_migrator() {
     let (via_cli, _g1, url_cli) = scratch().await;
     let run = invoke(&url_cli, "run");
     assert!(run.status.success(), "{}", all(&run));
-    assert!(out(&run).contains("locked cja-passport: "), "{}", out(&run));
-    assert!(!out(&run).contains(NOT_INCLUDED), "{}", out(&run));
+    assert_passport_included(&run, true);
 
     let (via_boot, _g2, url_boot) = scratch().await;
     fixture::connect(&url_boot).await.unwrap().close().await;
@@ -1017,6 +1043,7 @@ async fn passport_app_matches_boot_and_the_test_migrator() {
     let before = status_snapshot(&via_cli).await;
     let status = invoke(&url_cli, "status");
     assert_eq!(status.status.code(), Some(0), "{}", all(&status));
+    assert_passport_included(&status, true);
     let applied = fixture::expected_versions().len();
     assert_line(&status, &format!("applied: {applied}"));
     assert_line(&status, "pending: 0");
@@ -1024,6 +1051,39 @@ async fn passport_app_matches_boot_and_the_test_migrator() {
     let again = invoke(&url_cli, "run");
     assert!(again.status.success(), "{}", all(&again));
     assert_eq!(status_snapshot(&via_cli).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_lists_passport_as_pending_before_an_opted_in_run() {
+    let (pool, _guard, url) = scratch().await;
+    let tmp = TempDir::new().unwrap();
+    let stub_dir = full_stub(tmp.path(), "cja-stub");
+    let app = single_app(tmp.path(), &stub_dir);
+    let run = cli(&app, &url, &["migrate", "run"]);
+    assert!(run.status.success(), "{}", all(&run));
+    cja::sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (20990101000000, 'Unrelated', true, '\\x00', -1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // The same app, now opted in to Passport.
+    passport_stub(tmp.path());
+    let app = passport_app(tmp.path(), OPTED_IN);
+    let before = status_snapshot(&pool).await;
+    let status = cli(&app, &url, &["migrate", "status"]);
+    assert_eq!(status.status.code(), Some(0), "{}", all(&status));
+    assert_passport_included(&status, true);
+    let applied = forward_versions(&stub_dir.join("migrations")).len();
+    let passport = forward_versions(&passport_migrations_dir());
+    assert!(!passport.is_empty());
+    assert_line(&status, &format!("applied: {applied}"));
+    assert_line(&status, &format!("pending: {}", passport.len()));
+    assert_eq!(pending_versions(&status), passport, "{}", all(&status));
+    assert_line(&status, "unrelated (sibling) rows ignored: 1");
+    assert_eq!(status_snapshot(&pool).await, before);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1038,8 +1098,7 @@ async fn passport_without_the_feature_is_not_applied() {
     assert!(run.status.success(), "{}", all(&run));
     assert!(table_exists(&pool, "jobs").await);
     assert!(!table_exists(&pool, "passport_users").await);
-    assert_eq!(out(&run).matches(NOT_INCLUDED).count(), 1, "{}", out(&run));
-    assert!(!out(&run).contains("locked cja-passport"), "{}", out(&run));
+    assert_passport_included(&run, false);
 
     // A database another tool already migrated: Passport's rows are siblings.
     let passport = cja::sqlx::migrate::Migrator::new(passport_migrations_dir())
@@ -1062,10 +1121,14 @@ async fn passport_without_the_feature_is_not_applied() {
     }
     let status = cli(&app, &url, &["migrate", "status"]);
     assert_eq!(status.status.code(), Some(0), "{}", all(&status));
-    let cja_files = forward_files(&cja_crate_dir().join("migrations"));
-    assert_line(&status, &format!("applied: {cja_files}"));
-    assert_line(&status, "unrelated (sibling) rows ignored: 3");
-    assert!(out(&status).contains(NOT_INCLUDED), "{}", out(&status));
+    let applied = forward_versions(&cja_crate_dir().join("migrations")).len();
+    let siblings = forward_versions(&passport_migrations_dir()).len();
+    assert_line(&status, &format!("applied: {applied}"));
+    assert_line(
+        &status,
+        &format!("unrelated (sibling) rows ignored: {siblings}"),
+    );
+    assert_passport_included(&status, false);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1091,7 +1154,7 @@ async fn a_library_requesting_the_feature_does_not_opt_the_app_in() {
     assert!(run.status.success(), "{}", all(&run));
     assert!(table_exists(&pool, "jobs").await);
     assert!(!table_exists(&pool, "passport_users").await);
-    assert!(out(&run).contains(NOT_INCLUDED), "{}", out(&run));
+    assert_passport_included(&run, false);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1109,12 +1172,12 @@ async fn vendored_copies_count_as_the_apps_own_when_opted_out() {
 
     let status = cli(&app, &url, &["migrate", "status"]);
     assert_eq!(status.status.code(), Some(0), "{}", all(&status));
-    let applied =
-        forward_files(&stub_dir.join("migrations")) + forward_files(&app.join("migrations"));
+    let applied = forward_versions(&stub_dir.join("migrations")).len()
+        + forward_versions(&app.join("migrations")).len();
     assert_line(&status, &format!("applied: {applied}"));
     assert_line(&status, "pending: 0");
     assert_line(&status, "unrelated (sibling) rows ignored: 0");
-    assert!(out(&status).contains(NOT_INCLUDED), "{}", out(&status));
+    assert_passport_included(&status, false);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1259,21 +1322,23 @@ async fn vendored_passport_copies_dedupe_until_one_drifts() {
     let original = fs::read_to_string(&copy).unwrap();
 
     fs::write(&copy, format!("{original}-- edited\n")).unwrap();
-    for mode in ["run", "status"] {
-        let output = cli(&app, &url, &["migrate", mode]);
-        assert_eq!(output.status.code(), Some(2), "{}", all(&output));
-        let text = err(&output);
-        assert!(
-            text.contains("version 20261119000001 conflicts: cja-passport has"),
-            "{text}"
-        );
+    for database in [url.as_str(), UNREACHABLE] {
+        for mode in ["run", "status"] {
+            let output = cli(&app, database, &["migrate", mode]);
+            assert_eq!(output.status.code(), Some(2), "{}", all(&output));
+            let text = err(&output);
+            assert!(
+                text.contains("version 20261119000001 conflicts: cja-passport has"),
+                "{text}"
+            );
+        }
     }
     assert_eq!(ledger(&pool).await, Ledger::new());
 
     fs::write(&copy, original).unwrap();
     let run = cli(&app, &url, &["migrate", "run"]);
     assert!(run.status.success(), "{}", all(&run));
-    let expected = forward_files(&cja_crate_dir().join("migrations"))
-        + forward_files(&passport_migrations_dir());
+    let expected = forward_versions(&cja_crate_dir().join("migrations")).len()
+        + forward_versions(&passport_migrations_dir()).len();
     assert_eq!(ledger(&pool).await.len(), expected);
 }

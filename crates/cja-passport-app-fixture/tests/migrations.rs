@@ -175,12 +175,8 @@ async fn upgrade_adds_only_the_missing_cja_migration() {
     assert_eq!(relation_oids(&pool).await, oids);
 }
 
-#[test]
-fn vendored_passport_copies_dedupe_and_drifted_copies_are_refused() {
-    let without_copies = cja_passport::combined_migrator(&no_migrations()).unwrap();
-    let with_copies = cja_passport::combined_migrator(&passport_set()).unwrap();
-    assert_eq!(with_copies.iter().count(), without_copies.iter().count());
-
+/// Passport's own files with one forward migration edited, and its version.
+fn drifted_copies() -> (Migrator, i64) {
     let mut copies: Vec<Migration> = passport_set().iter().cloned().collect();
     let edited = copies
         .iter_mut()
@@ -194,14 +190,38 @@ fn vendored_passport_copies_dedupe_and_drifted_copies_are_refused() {
         "CREATE TABLE edited (id INT);".into_sql_str(),
         false,
     );
-    let error = cja_passport::combined_migrator(&Migrator::with_migrations(copies))
-        .unwrap_err()
-        .to_string();
+    (Migrator::with_migrations(copies), version)
+}
+
+#[track_caller]
+fn assert_drift_error(error: &str, version: i64) {
     assert!(
         error.contains(&format!("version {version} conflicts: cja-passport has")),
         "{error}"
     );
     assert!(error.contains("but app has"), "{error}");
+}
+
+#[test]
+fn vendored_passport_copies_dedupe_and_drifted_copies_are_refused() {
+    let without_copies = cja_passport::combined_migrator(&no_migrations()).unwrap();
+    let with_copies = cja_passport::combined_migrator(&passport_set()).unwrap();
+    assert_eq!(with_copies.iter().count(), without_copies.iter().count());
+
+    let (drifted, version) = drifted_copies();
+    let error = cja_passport::combined_migrator(&drifted).unwrap_err();
+    assert_drift_error(&error.to_string(), version);
+}
+
+/// The URL can't be parsed, so reporting the conflict instead of a connection
+/// error proves boot merges before it connects.
+#[tokio::test]
+async fn boot_refuses_a_drifted_copy_before_connecting() {
+    let (drifted, version) = drifted_copies();
+    let error = cja_passport::connect_and_migrate("not a database url", &drifted)
+        .await
+        .unwrap_err();
+    assert_drift_error(&error.to_string(), version);
 }
 
 #[sqlx::test(migrator = "cja_passport_app_fixture::MIGRATOR")]
