@@ -1084,11 +1084,15 @@ fn generated_ci_matches_reusable_workflows_in_checkout() {
         step(deny, "Checkout")["uses"].as_str(),
         Some("actions/checkout@v4")
     );
+    let install = step(deny, "Install cargo-binstall");
+    assert_eq!(install["shell"].as_str(), Some("bash"));
     assert_eq!(
-        step(deny, "Install cargo-binstall")["run"].as_str(),
-        Some(
-            "curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash"
-        )
+        install["run"].as_str(),
+        Some(concat!(
+            r#"curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --output "$RUNNER_TEMP/install-cargo-binstall.sh" https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh"#,
+            "\n",
+            r#"bash "$RUNNER_TEMP/install-cargo-binstall.sh""#
+        ))
     );
     assert_eq!(
         step(deny, "Install cargo-deny")["run"].as_str(),
