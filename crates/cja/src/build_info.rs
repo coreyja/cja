@@ -1,4 +1,4 @@
-//! Compile-time build metadata, read by the [`build_info!`] macro.
+//! Compile-time build metadata, read by the [`build_info!`](crate::build_info!) macro.
 //!
 //! Apps call `cja_build::emit_build_info()` from their `build.rs` (see
 //! `cja-build`'s docs) and read the result here. Without a `build.rs`, the

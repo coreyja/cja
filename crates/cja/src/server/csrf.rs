@@ -91,4 +91,60 @@ mod tests {
             assert!(!verify_csrf(&key, Uuid::nil(), None, &token));
         }
     }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn uuid() -> impl Strategy<Value = Uuid> {
+            any::<[u8; 16]>().prop_map(Uuid::from_bytes)
+        }
+
+        proptest! {
+            /// A minted token verifies for exactly the (session, user) pair it was
+            /// minted for.
+            #[test]
+            fn mint_verifies_only_its_binding(
+                session in uuid(),
+                user in proptest::option::of(uuid()),
+                other_session in uuid(),
+                other_user in proptest::option::of(uuid()),
+            ) {
+                let key = CookieKey::generate();
+                let token = mint_csrf(&key, session, user);
+                prop_assert_eq!(token.len(), 43);
+                prop_assert!(verify_csrf(&key, session, user, &token));
+                prop_assert_eq!(
+                    verify_csrf(&key, other_session, other_user, &token),
+                    (other_session, other_user) == (session, user)
+                );
+            }
+
+            /// Changing any single character of a valid token makes it fail.
+            #[test]
+            fn any_single_char_edit_is_rejected(
+                session in uuid(),
+                user in proptest::option::of(uuid()),
+                index in 0usize..43,
+                replacement in proptest::sample::select(
+                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_+/=!".to_vec()
+                ),
+            ) {
+                let key = CookieKey::generate();
+                let token = mint_csrf(&key, session, user);
+                let mut bytes = token.clone().into_bytes();
+                prop_assume!(bytes[index] != replacement);
+                bytes[index] = replacement;
+                let tampered = String::from_utf8(bytes).unwrap();
+                prop_assert!(!verify_csrf(&key, session, user, &tampered));
+            }
+
+            /// Arbitrary input never verifies (and never panics).
+            #[test]
+            fn arbitrary_strings_are_rejected(token in ".{0,64}") {
+                let key = CookieKey::generate();
+                prop_assert!(!verify_csrf(&key, Uuid::nil(), None, &token));
+            }
+        }
+    }
 }

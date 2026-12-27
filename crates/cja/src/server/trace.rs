@@ -39,7 +39,9 @@ tokio::task_local! {
 /// `finished processing request` event. The event field is otherwise a free
 /// string; these are its known values.
 pub const AUTH_TYPE_PASSPORT: &str = "passport";
+/// `auth_type` for a user authenticated by a cja browser session.
 pub const AUTH_TYPE_SESSION: &str = "session";
+/// `auth_type` for a user authenticated by an API or bearer token.
 pub const AUTH_TYPE_TOKEN: &str = "token";
 
 /// Record the authenticated user for the request this code is serving, so

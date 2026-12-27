@@ -110,6 +110,8 @@ pub async fn prune(pool: &sqlx::PgPool, idle: std::time::Duration) -> crate::Res
 pub struct CJASession {
     /// Unique identifier for this session
     pub session_id: uuid::Uuid,
+    /// The logged-in user, or `None` for an anonymous session. Set by
+    /// [`login`] and cleared by [`logout`].
     pub user_id: Option<uuid::Uuid>,
     /// Timestamp of last activity. Bumped by the `update_sessions_updated_at`
     /// DB trigger on every UPDATE; the `Session` extractor refreshes it at
@@ -324,14 +326,17 @@ pub trait AppSession: Sized {
     /// This provides access to the core session fields like ID and timestamps.
     fn inner(&self) -> &CJASession;
 
+    /// The session's unique ID.
     fn session_id(&self) -> &uuid::Uuid {
         &self.inner().session_id
     }
 
+    /// When the session was created.
     fn created_at(&self) -> &jiff::Timestamp {
         &self.inner().created_at
     }
 
+    /// When the session row was last updated.
     fn updated_at(&self) -> &jiff::Timestamp {
         &self.inner().updated_at
     }
@@ -523,14 +528,23 @@ impl AppSession for CJASession {
     }
 }
 
+/// A one-shot message stored on a session by [`set_flash`] and consumed by
+/// [`take_flash`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Flash {
+    /// The message text.
     pub message: String,
+    /// The flash type, usually one of the `FLASH_TYPE_*` constants. Empty
+    /// when none was stored.
     pub kind: String,
 }
+/// Flash type for a successful action.
 pub const FLASH_TYPE_SUCCESS: &str = "success";
+/// Flash type for neutral information.
 pub const FLASH_TYPE_INFO: &str = "info";
+/// Flash type for a warning.
 pub const FLASH_TYPE_WARNING: &str = "warning";
+/// Flash type for an error.
 pub const FLASH_TYPE_ERROR: &str = "error";
 
 /// Replace the pending message on a live session.

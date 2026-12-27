@@ -237,6 +237,7 @@ pub mod jobs;
 pub mod server;
 pub mod testing;
 
+/// The [`AppState`](app_state::AppState) trait every cja app implements.
 pub mod app_state;
 pub mod boot;
 pub mod build_info;
@@ -252,6 +253,7 @@ pub use maud;
 pub mod contract;
 #[cfg(feature = "postgres")]
 pub mod db;
+/// Supervision of long-running tasks and graceful shutdown.
 pub mod tasks;
 #[doc(hidden)]
 pub mod tls;

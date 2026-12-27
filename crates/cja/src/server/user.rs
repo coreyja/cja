@@ -38,6 +38,10 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 
+/// An application user type that can be loaded from a session's `user_id`.
+///
+/// Implement this for your user model to use the [`CurrentUser`] and
+/// [`OptionalUser`] extractors.
 #[async_trait::async_trait]
 pub trait SessionUser: Sized + Send + Sync {
     /// Return None for a deleted or unknown user.
@@ -45,9 +49,23 @@ pub trait SessionUser: Sized + Send + Sync {
     /// Root-relative path without query or fragment.
     const LOGIN_PATH: &'static str = "/login";
 }
+/// Extractor for a request that requires a logged-in user.
+///
+/// When the session has no user (or [`SessionUser::find_by_id`] returns
+/// `None`), an HTML `GET` is redirected to [`SessionUser::LOGIN_PATH`] with a
+/// `return_to` query parameter; every other request is rejected with
+/// `401 Unauthorized`. A failed lookup is a `500`.
 pub struct CurrentUser<U: SessionUser>(pub U);
+/// Extractor for the logged-in user, or `None` for an anonymous request.
+///
+/// Never redirects; only a failed user lookup rejects (with a `500`).
 pub struct OptionalUser<U: SessionUser>(pub Option<U>);
 
+/// Whether `path` is safe to redirect to after login.
+///
+/// Accepts only root-relative paths: it must start with a single `/` (not
+/// `//`) and contain no backslash, `#`, or ASCII control characters, so the
+/// browser cannot resolve it to another origin.
 #[must_use]
 pub fn safe_return_to(path: &str) -> bool {
     path.starts_with('/')
@@ -133,5 +151,48 @@ impl<A: AppState + Send + Sync, U: SessionUser> FromRequestParts<A> for CurrentU
             );
         }
         Err(Redirect::to(&target).into_response())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_return_to;
+    use proptest::prelude::*;
+
+    /// Strings biased toward the characters that matter for open redirects.
+    fn path_like() -> impl Strategy<Value = String> {
+        prop_oneof![
+            "[/\\\\#?:@%.a-z\t\n ]{0,16}",
+            "/[/\\\\#?:@%.a-z\t\n ]{0,16}",
+            any::<String>(),
+        ]
+    }
+
+    proptest! {
+        /// Anything accepted resolves to the same origin when a browser
+        /// follows it as a redirect from the app.
+        #[test]
+        fn accepted_paths_stay_on_origin(path in path_like()) {
+            if safe_return_to(&path) {
+                let base = url::Url::parse("https://app.example/login").unwrap();
+                let resolved = base.join(&path).unwrap();
+                prop_assert_eq!(resolved.origin(), base.origin(), "{:?} -> {}", path, resolved);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_known_open_redirects() {
+        for path in [
+            "//evil.example",
+            "/\\evil.example",
+            "https://evil.example",
+            "",
+            "/\tx",
+            "/a#b",
+        ] {
+            assert!(!safe_return_to(path), "{path:?}");
+        }
+        assert!(safe_return_to("/dashboard?tab=1"));
     }
 }
