@@ -9,6 +9,10 @@ workspace = true
 
 [features]
 default = []
+# This app applies cja-passport's migrations as part of its merged set. Turns
+# on the boot and test entry points, and `cja migrate` reads it from the app's
+# own dependency entry. See "Setup" in the README.
+migrations = []
 tailnet = ["dep:cja-tailnet", "dep:setec", "dep:bytes", "dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio-rustls"]
 
 [dependencies]
@@ -41,6 +45,7 @@ async-trait.workspace = true
 tower-cookies = { version = "0.11", features = ["private"] }
 
 [dev-dependencies]
+cja-passport = { path = ".", features = ["migrations"] }
 httpmock = "0.8"
 rsa = { version = "0.9", features = ["pem"] }
 tower = { version = "0.5", features = ["util"] }

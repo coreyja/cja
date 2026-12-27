@@ -10,7 +10,7 @@
 //! - **Full-Stack Project Generation**: Creates complete CJA applications with HTTP server, database integration, and optional background processing
 //! - **Feature Flags**: Opt-out of specific features (`--no-jobs`, `--no-cron`, `--no-sessions`) for minimal deployments
 //! - **Smart Defaults**: All features enabled by default, with intelligent dependency handling
-//! - **Database Migrations**: `cja::db::connect_and_migrate` merges cja's and the app's migrations and runs them under the boot lock; no migration files are copied (apps that keep their own copies use `cja sync-migrations`); `cja migrate run|status` applies or inspects the same merged set from the command line, using the cja revision the app's `Cargo.lock` pins
+//! - **Database Migrations**: `cja::db::connect_and_migrate` merges cja's and the app's migrations and runs them under the boot lock; no migration files are copied (apps that keep their own copies use `cja sync-migrations`); `cja migrate run|status` applies or inspects the same merged set from the command line, using the cja revision the app's `Cargo.lock` pins, plus cja-passport's migrations when the app enables its `migrations` feature
 //! - **Production Ready**: Generated projects include proper error handling, logging, and configuration
 //!
 //! ## Quick Start
@@ -284,8 +284,9 @@ fn build_cli() -> Command {
                 .arg_required_else_help(true)
                 .subcommand(
                     migrate_args(Command::new("run")).about(
-                        "Apply cja's migrations (from the app's locked cja revision) plus the \
-                         app's own migrations as one merged set. Points at a direct Postgres \
+                        "Apply cja's migrations (from the app's locked cja revision), those of \
+                         cja-passport if the app's own dependency enables its `migrations` \
+                         feature, and the app's own as one merged set. Points at a direct Postgres \
                          endpoint (`DATABASE_URL` or `--database-url`).",
                     ),
                 )
@@ -1454,7 +1455,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Install cargo-binstall
-        run: curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+        shell: bash
+        run: |-
+          curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --output "$RUNNER_TEMP/install-cargo-binstall.sh" https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh
+          bash "$RUNNER_TEMP/install-cargo-binstall.sh"
       - name: Install cargo-deny
         # Pinned: an unpinned `cargo binstall <tool>` resolves "latest"
         # at build time and has broken CI/Docker builds the day a new

@@ -165,7 +165,8 @@ created the file). Apps get it through `cja::db::connect_and_migrate` /
 `migrate_all` (boot) and `cja::combined_migrator!` (for `#[sqlx::test]`), which
 merge cja's set with the app's own; a new framework migration reaches them on
 their next `cargo update`/deploy. `crates/cja.app/migrations/` holds only the
-example app's own migrations. See [the migrations guide](migrations.md).
+example app's own migrations. Apps that use cja-passport call its versions of
+these entry points. See [the migrations guide](migrations.md).
 
 The `cargo sqlx prepare` database must carry the merged schema. Use a fresh
 disposable database and `cja migrate run` from the app directory (it applies

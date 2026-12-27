@@ -35,6 +35,7 @@ predicates = "3.1"
 tempfile = "3"
 serde_yaml = "0.9"
 cja = { path = "../cja", version = "0.0.1", default-features = false, features = ["postgres", "testing"] }
+cja-passport-app-fixture = { path = "../cja-passport-app-fixture" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [lints]

@@ -52,7 +52,7 @@ crates/
 lib.rs             — Re-exports (uuid, color_eyre, maud, jiff; sqlx and jiff_sqlx with postgres)
 app_state.rs       — AppState trait
 setup.rs           — tracing initialization (stdout + Eyes + optional PostHog OTLP)
-db.rs              — With postgres: run_migrations() (framework-only apps); combined_migrator() and the combined_migrator! test macro; migrate_all()/connect_and_migrate() run the merged cja+app set under the boot advisory lock
+db.rs              — With postgres: run_migrations() (framework-only apps); combined_migrator() and the combined_migrator! test macro; combined_migrator_with()/merge_migrators() take any number of named MigrationSets; migrate_all()/connect_and_migrate() run the merged set under the boot advisory lock
 tasks.rs           — Supervisor, ShutdownBudget, NamedTask, wait_for_first_error
 jobs/
   mod.rs           — Job trait, enqueue logic, constants (DEFAULT_MAX_RETRIES, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_RECLAIM_WINDOW)
@@ -475,15 +475,16 @@ suspension, failure classification, and the enqueue/wake contract.
 
 ## Migration Locations
 
-Two migration directories exist in the repository:
+These migration directories feed the merged migrator:
 
 | Location | Purpose | Used by |
 |----------|---------|---------|
 | `crates/cja/migrations/` | **Source of truth** for the framework schema | embedded via `sqlx::migrate!("./migrations")` by `cja::db::combined_migrator` / `run_migrations` |
+| `crates/cja-passport/migrations/` | Passport users, sessions, login attempts and MCP OAuth | embedded by `cja_passport::combined_migrator` behind the `migrations` feature |
 | `crates/cja.app/migrations/` | The example app's OWN migrations only | `sqlx::migrate!()` in `cja_site` |
 
 `cja::db::combined_migrator` merges cja's embedded set with an app's: grouped by
-version, one forward and one down per side, identical copies deduplicated
+version, one forward and one down per set, identical copies deduplicated
 (equal checksums), differing copies and unpaired downs rejected before any
 database contact, `ignore_missing` on for sibling rows. `migrate_all` /
 `connect_and_migrate` additionally validate applied checksums up front and run
@@ -491,11 +492,19 @@ the merged set on one pinned connection under the boot advisory lock
 (`MIGRATION_LOCK_ID`, try-lock polling). CLI-generated apps and cja.app both
 call `cja::db::connect_and_migrate`. See [the migrations guide](migrations.md).
 
+cja can't depend on cja-passport, so `cja_passport::combined_migrator`,
+`migrate_all`, `connect_and_migrate` and the `combined_migrator!` test macro
+live there. They pass Passport's set to `cja::db::combined_migrator_with`, which
+merges `[cja, cja-passport, app]`. `crates/cja-passport-app-fixture` is an app
+of that shape for the acceptance tests.
+
 `cja migrate run|status` (`crates/cli`) does not embed cja's migrations: it
 locates the cja revision the app's `Cargo.lock` pins (`cargo metadata --locked`),
 reads that checkout's `migrations/`, merges it with the app's via
 `cja::db::merge_migrators`, and applies it through `cja::db::migrate_all_with`,
-the same code the boot path uses.
+the same code the boot path uses. cja-passport's locked `migrations/` join the
+merge only when the selected app's own dependency entry enables the `migrations`
+feature (`crates/cli/src/locked.rs`).
 
 ### Schema contract
 
