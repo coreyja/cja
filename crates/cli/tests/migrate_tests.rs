@@ -1342,3 +1342,47 @@ async fn vendored_passport_copies_dedupe_until_one_drifts() {
         + forward_versions(&passport_migrations_dir()).len();
     assert_eq!(ledger(&pool).await.len(), expected);
 }
+
+// sqlx-postgres 0.9.0 built `whoami` without `std`, so a URL without a user
+// logged in as "anonymous". The check runs in a child process because PGUSER
+// overrides the OS user and must be unset.
+#[cfg(unix)]
+#[test]
+fn a_url_without_a_user_connects_as_the_os_user() {
+    const PROBE: &str = "CJA_OS_USER_PROBE";
+    const PASSED: &str = "user-less URL resolved to the OS user";
+    if std::env::var_os(PROBE).is_some() {
+        let options: cja::sqlx::postgres::PgConnectOptions =
+            "postgres:///fixture?host=/var/run/postgresql"
+                .parse()
+                .unwrap();
+        assert_eq!(options.get_database(), Some("fixture"));
+
+        let id = std::process::Command::new("id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        assert!(id.status.success(), "{}", all(&id));
+        let stdout = String::from_utf8(id.stdout).unwrap();
+        let os_user = stdout.trim();
+        assert_ne!(os_user, "");
+        assert_eq!(options.get_username(), os_user);
+        println!("{PASSED}");
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_url_without_a_user_connects_as_the_os_user",
+            "--nocapture",
+        ])
+        .env(PROBE, "1")
+        .env_remove("PGUSER")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains(PASSED),
+        "{}",
+        all(&output)
+    );
+}
