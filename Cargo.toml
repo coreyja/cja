@@ -21,7 +21,7 @@ items_after_statements = "allow"
 unsafe_code = "forbid"
 
 [workspace.dependencies]
-sqlx = { version = "0.9", default-features = false, features = [
+sqlx = { version = "0.9.1", default-features = false, features = [
   "postgres",
   "runtime-tokio",
   "tls-rustls",
