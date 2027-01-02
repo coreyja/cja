@@ -81,7 +81,7 @@ pub fn provider(socket: &Path, sts: &MockServer) -> LanyardCredentialProvider {
         .unwrap()
         .with_sts_endpoint(&sts.uri())
         .unwrap();
-    config.lanyard_socket = socket.to_owned();
+    socket.clone_into(&mut config.lanyard_socket);
     LanyardCredentialProvider::new(config).unwrap()
 }
 

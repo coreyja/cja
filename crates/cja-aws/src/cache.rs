@@ -215,7 +215,11 @@ impl SessionCache {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, task::Poll};
+    use std::{
+        cell::Cell,
+        future::{Ready, ready},
+        task::Poll,
+    };
 
     use futures::{future::join_all, poll};
     use tokio::{sync::Notify, time::advance};
@@ -253,9 +257,9 @@ mod tests {
     }
 
     impl Exchanges {
-        async fn now(&self, result: Result<Session, Error>) -> Result<Session, Error> {
+        fn now(&self, result: Result<Session, Error>) -> Ready<Result<Session, Error>> {
             self.count.set(self.count.get() + 1);
-            result
+            ready(result)
         }
 
         async fn gated(
@@ -282,12 +286,12 @@ mod tests {
         cache.get_or_renew(|| exchanges.now(result)).await
     }
 
-    /// A cache holding session `old` with `left` of its hour remaining.
-    async fn cache_with(left: Duration) -> SessionCache {
+    /// A cache holding the one-hour session `old`, minted `age` ago.
+    async fn cache_aged(age: Duration) -> SessionCache {
         let cache = SessionCache::default();
         let seeded = call(&cache, &Exchanges::default(), Ok(session("old", HOUR))).await;
         assert_eq!(key(&seeded), "old");
-        advance(HOUR - left).await;
+        advance(age).await;
         cache
     }
 
@@ -328,7 +332,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn renews_inside_the_window_only() {
-        let cache = cache_with(Duration::from_mins(6)).await;
+        let cache = cache_aged(Duration::from_mins(54)).await;
         let exchanges = Exchanges::default();
         let early = call(&cache, &exchanges, Ok(session("new", HOUR))).await;
         assert_eq!((key(&early), exchanges.count.get()), ("old", 0));
@@ -379,7 +383,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn only_the_renewing_caller_waits_while_the_session_is_valid() {
-        let cache = cache_with(Duration::from_mins(4)).await;
+        let cache = cache_aged(Duration::from_mins(56)).await;
         let exchanges = Exchanges::default();
         let mut callers: Vec<_> = (0..10)
             .map(|_| Box::pin(cache.get_or_renew(|| exchanges.gated(|| Ok(session("new", HOUR))))))
@@ -396,7 +400,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn failed_renewal_keeps_valid_credentials_and_backs_off() {
-        let cache = cache_with(Duration::from_mins(4)).await;
+        let cache = cache_aged(Duration::from_mins(56)).await;
         let exchanges = Exchanges::default();
         let failed = call(&cache, &exchanges, Err(outage())).await;
         assert_eq!((key(&failed), exchanges.count.get()), ("old", 1));
@@ -412,7 +416,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn failure_after_expiry_is_returned_and_retried_at_once() {
-        let cache = cache_with(Duration::from_mins(4)).await;
+        let cache = cache_aged(Duration::from_mins(56)).await;
         advance(Duration::from_mins(5)).await;
         let exchanges = Exchanges::default();
         let failed = call(&cache, &exchanges, Err(outage())).await;
@@ -423,7 +427,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn session_expiring_during_a_failed_renewal_is_not_returned() {
-        let cache = cache_with(Duration::from_mins(4)).await;
+        let cache = cache_aged(Duration::from_mins(56)).await;
         let exchanges = Exchanges::default();
         let mut caller = Box::pin(cache.get_or_renew(|| exchanges.gated(|| Err(outage()))));
         assert!(poll!(&mut caller).is_pending());
@@ -476,7 +480,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn expiry_between_look_up_and_renew_waits_for_the_renewal() {
-        let cache = cache_with(Duration::from_mins(4)).await;
+        let cache = cache_aged(Duration::from_mins(56)).await;
         let exchanges = Exchanges::default();
         let mut a = Box::pin(cache.get_or_renew(|| exchanges.gated(|| Ok(session("new", HOUR)))));
         assert!(poll!(&mut a).is_pending());
@@ -507,7 +511,7 @@ mod tests {
         );
 
         let exchanges = Exchanges::default();
-        let cache = cache_with(Duration::from_mins(4)).await;
+        let cache = cache_aged(Duration::from_mins(56)).await;
         let kept = call(&cache, &exchanges, Ok(session("expired", Duration::ZERO))).await;
         assert_eq!((key(&kept), exchanges.count.get()), ("old", 1));
         let backing_off = call(&cache, &exchanges, Ok(session("new", HOUR))).await;
