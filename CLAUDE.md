@@ -14,6 +14,7 @@ The project uses a Cargo workspace with these main crates:
 - `crates/setec/` - Standalone HTTP client for Tailscale's setec secrets server (no cja dependency); transport is a pluggable `Dialer` (`TcpDialer` for hosts running tailscaled)
 - `crates/cja-secret/` (+ `cja-secret-macros`) - `#[derive(Secrets)]` typed handles loaded from setec at boot, kept in memory only, refreshed by a supervised task. `tailnet` feature joins the tailnet in-process via `cja-tailnet`
 - `crates/cja-tailnet/` - In-process ephemeral tailnet node (tailscale-rs fork, pinned) with keyless join via workload identity federation (GCP today); implements `setec::Dialer`
+- `crates/cja-aws/` - Short-lived AWS credentials from a lanyard identity (`AssumeRoleWithWebIdentity`), cached in memory and renewed on demand. Uses `cja-tailnet`'s lanyard socket client; no AWS SDK
 
 ### Key Components
 
