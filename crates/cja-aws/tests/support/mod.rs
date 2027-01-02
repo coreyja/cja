@@ -77,9 +77,13 @@ pub async fn fake_sts(script: Vec<Box<dyn Respond>>) -> MockServer {
 }
 
 pub fn provider(socket: &Path, sts: &MockServer) -> LanyardCredentialProvider {
+    provider_at(socket, &sts.uri())
+}
+
+pub fn provider_at(socket: &Path, sts_endpoint: &str) -> LanyardCredentialProvider {
     let mut config = AwsCredentialsConfig::new(ROLE, "us-east-1")
         .unwrap()
-        .with_sts_endpoint(&sts.uri())
+        .with_sts_endpoint(sts_endpoint)
         .unwrap();
     socket.clone_into(&mut config.lanyard_socket);
     LanyardCredentialProvider::new(config).unwrap()

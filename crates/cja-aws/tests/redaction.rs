@@ -13,7 +13,7 @@ use std::{
 };
 
 use cja_aws::Error;
-use support::{FakeLanyard, failure, fake_sts, form, provider, success, success_xml};
+use support::{FakeLanyard, failure, fake_sts, form, provider, provider_at, success, success_xml};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing_subscriber::fmt::{MakeWriter, format::FmtSpan};
 use wiremock::{Request, Respond, ResponseTemplate};
@@ -136,6 +136,38 @@ async fn sts_error_paths() {
     }
 }
 
+/// STS drops the connection, so the error comes from reqwest, whose message
+/// would quote the endpoint URL.
+async fn sts_transport_error_path() {
+    let lanyard = FakeLanyard::start(None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/distinctive-endpoint-path",
+        listener.local_addr().unwrap()
+    );
+    let server = tokio::spawn(async move { drop(listener.accept().await.unwrap()) });
+    let error = provider_at(&lanyard.socket(), &endpoint)
+        .credentials()
+        .await
+        .unwrap_err();
+    server.await.unwrap();
+    // Positive control: the token was minted, so the failure is at STS.
+    assert_eq!(lanyard.mints(), 1);
+    assert!(
+        matches!(
+            error,
+            Error::Step {
+                step: "AWS AssumeRoleWithWebIdentity",
+                ..
+            }
+        ),
+        "{error}"
+    );
+    let shown = format!("{error} {error:?}");
+    assert!(!shown.contains("distinctive-endpoint-path"), "{shown}");
+    assert_clean_error(&error);
+}
+
 async fn lanyard_error_paths() {
     let lanyard = FakeLanyard::start(Some((500, "could not sign CanaryToken.7")));
     assert_eq!(
@@ -189,6 +221,7 @@ async fn no_secret_reaches_logs_debug_or_errors() {
     success_path().await;
     failed_renewal_path().await;
     sts_error_paths().await;
+    sts_transport_error_path().await;
     lanyard_error_paths().await;
     truncated_lanyard_response_path().await;
 
