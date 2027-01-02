@@ -26,7 +26,8 @@ use zeroize::Zeroizing;
 
 const DEFAULT_JOIN_TIMEOUT: Duration = Duration::from_secs(30);
 const LANYARD_JOIN_TIMEOUT: Duration = Duration::from_secs(120);
-const LANYARD_SOCKET: &str = "/run/lanyard/lanyard.sock";
+/// The default path of the app's lanyard socket.
+pub const LANYARD_SOCKET: &str = "/run/lanyard/lanyard.sock";
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const AUTH_KEY_TTL_SECS: u64 = 300;
@@ -442,8 +443,12 @@ async fn lanyard_api_token(
     })
 }
 
+/// Mints a fresh 5-minute OIDC token for `audience` over the app's lanyard socket.
+///
+/// The returned [`Error`] may contain up to 500 characters of the response
+/// body, so callers that log it must decide whether that is acceptable.
 #[cfg(unix)]
-async fn lanyard_id_token(socket: &Path, audience: &str) -> Result<Zeroizing<String>, Error> {
+pub async fn lanyard_id_token(socket: &Path, audience: &str) -> Result<Zeroizing<String>, Error> {
     const STEP: &str = "lanyard ID token";
     #[derive(serde::Deserialize)]
     struct TokenResponse {
@@ -472,8 +477,12 @@ async fn lanyard_id_token(socket: &Path, audience: &str) -> Result<Zeroizing<Str
     Ok(parsed.token)
 }
 
+/// Mints a fresh 5-minute OIDC token for `audience` over the app's lanyard socket.
+///
+/// The returned [`Error`] may contain up to 500 characters of the response
+/// body, so callers that log it must decide whether that is acceptable.
 #[cfg(not(unix))]
-async fn lanyard_id_token(_socket: &Path, _audience: &str) -> Result<Zeroizing<String>, Error> {
+pub async fn lanyard_id_token(_socket: &Path, _audience: &str) -> Result<Zeroizing<String>, Error> {
     Err(identity_error(
         "lanyard ID token",
         io::Error::new(io::ErrorKind::Unsupported, "lanyard requires Unix sockets"),

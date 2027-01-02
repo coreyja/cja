@@ -26,6 +26,9 @@ with backoff for up to 90 seconds. It exposes the final 403 and retry budget
 if the attempts fail. An explicit join timeout below 90 seconds can end the
 retry early as `Error::JoinTimeout`.
 
+`lanyard_id_token` is public, and [`cja-aws`](../cja-aws) uses it to get AWS
+credentials from the same socket.
+
 ## Fly Machines setup
 
 Infra DEV-2539 owns the home-server federated identity and ACL. Its Tailscale
