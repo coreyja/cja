@@ -741,8 +741,10 @@ This merges cja's migrations with your app's into one ordered set (identical
 vendored copies are deduplicated, conflicting ones rejected), validates applied
 checksums, and runs them on one pinned connection under a boot advisory lock
 that is safe for concurrent boots and for `CREATE INDEX CONCURRENTLY`
-migrations. Point it at a direct Postgres endpoint, not a transaction-mode
-pooler.
+migrations. It refuses to run through a transaction-mode pooler (Neon
+`-pooler` hosts are rejected up front; other poolers are caught when the lock
+is not held by the migrating backend), so point it at a direct Postgres
+endpoint.
 
 For `#[sqlx::test]`, declare `cja::combined_migrator!();` in your lib crate and
 use `#[sqlx::test(migrator = "crate::MIGRATOR")]` (see `cja::testing`).
